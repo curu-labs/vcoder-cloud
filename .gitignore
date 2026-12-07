@@ -1,0 +1,7 @@
+.DS_Store
+.env
+bin/
+crates/target/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

@@ -1,0 +1,16 @@
+[package]
+name = "vcoder-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+vcoder-fs = { path = "../vcoder-fs" }
+vcoder-protocol = { path = "../vcoder-protocol" }
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

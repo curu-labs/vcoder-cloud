@@ -1,0 +1,35 @@
+# VCoder Cloud (`vcoder-cloud`)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**依托 Kubernetes [Coder](https://github.com/coder/coder) 常驻远程开发工作区的云端自主软件工程 Agent 平台。**
+
+`vcoder-cloud` 是 Curu Labs 产品矩阵中的**专业云端编码引擎**，与日常办公协同平台 **[VBot](https://github.com/curu-labs/vbot)** 及本地终端/IDE 编程副驾 **`vcoder`** 协同工作：
+- **VBot** 承载 7×24 日常办公、跨 SaaS 应用（飞书 / Plane / Confluence）协同、轻量办公 VM 与统一审批收件箱；
+- 当办公同事或研发人员发起**仓库级代码开发、Bug 修复、全量编译单测与 PR 提审**任务时，交由 **`vcoder-cloud`** 按需唤醒用户在既有 K8s Coder 集群中的**常驻主力 Workspace**，并在物理锁定的独立 **Git Worktree** 内完成编码与验证。
+
+## 核心架构特性
+
+1. **Go SWE 控制面（`cmd/vcoder-cloudd`）+ 权威 Rust 执行引擎（`crates/vcoder-*`）**：
+   - 控制面托管 1:1 CLI-Parity SWE Agent Loop、`Explore / Plan` 代码子代理、`StuckDetector` 死循环检测、`ObservationMasking`、`TurnCheckpoint` 零协程审批挂起与零密钥 `gitforge` PR 发布；
+   - Coder Workspace Pod 内仅由 `coder_script (run_on_start = true)` 自启动零外部依赖的静态单二进制 **`vcoder-runner`**（出站反向 WSS 连接，无需暴露入站端口，容器内零模型密钥与零永久 Git PAT）。
+2. **个人 Coder 授权与无损唤醒（`internal/coder`）**：
+   - 使用用户个人授权的 `Coder-Session-Token` 调用 Coder `/api/v2`，仅查询与唤醒（`transition: "start"`）用户既有常驻主力 Workspace，绝不擅自创建或销毁用户开发环境。
+3. **主力工作区物理防踩踏（Locked Git Worktree Confinement）**：
+   - 对用户主目录（如 `~/workspace/<repo>`）仅执行只读 `git fetch`；
+   - 每次任务强制在 `~/.vcoder/worktrees/<repo>-<task_id>` 建立独立 Git Worktree 并启用 `WorkspaceGuard` 锁定（拒绝 `ExitWorktree` 或 `..` 越界），天然共享 `~/.cargo`、`~/go/pkg/mod`、`pnpm` 缓存且零扰动开发者正在编辑的主工作树；
+   - 自动生成直达该 Worktree 的 **Coder Web IDE (`code-server`)** 与 **VS Code Remote** 一键接管深链。
+
+## 构建与测试
+
+```bash
+# 1. 构建并测试权威 Rust 执行器工作区 (vcoder-runner)
+cargo test --locked --workspace --manifest-path crates/Cargo.toml
+cargo build --release --locked --manifest-path crates/Cargo.toml -p vcoder-runner
+
+# 2. 运行 Go 云端 SWE 控制面测试与构建
+go test -count=1 -race ./...
+go build -o bin/vcoder-cloudd ./cmd/vcoder-cloudd
+```
+
+基于 [MIT License](LICENSE) 开源。

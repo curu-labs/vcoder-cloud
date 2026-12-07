@@ -1,0 +1,29 @@
+[package]
+name = "vcoder-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vcoder-runner"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+url = "2.5"
+vcoder-fs = { path = "../vcoder-fs" }
+vcoder-protocol = { path = "../vcoder-protocol" }
+vcoder-pty = { path = "../vcoder-pty" }
+vcoder-sandbox = { path = "../vcoder-sandbox" }
+vcoder-search = { path = "../vcoder-search" }
+
+[dev-dependencies]
+tempfile.workspace = true
+rcgen = "0.13"
