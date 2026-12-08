@@ -4,8 +4,8 @@
 
 **依托 Kubernetes [Coder](https://github.com/coder/coder) 常驻远程开发工作区的云端自主软件工程 Agent 平台。**
 
-`vcoder-cloud` 是 Curu Labs 产品矩阵中的**专业云端编码引擎**，与日常办公协同平台 **[VBot](https://github.com/curu-labs/vbot)** 及本地终端/IDE 编程副驾 **`vcoder`** 协同工作：
-- **VBot** 承载 7×24 日常办公、跨 SaaS 应用（飞书 / Plane / Confluence）协同、轻量办公 VM 与统一审批收件箱；
+`vcoder-cloud` 是 Curu Labs 产品矩阵中的**专业云端编码引擎**，与日常办公桌面工作台 **[VBot App](https://github.com/curu-labs/vbot-app)**、办公控制面 **[VBot Control Plane (`vbot-controld`)](https://github.com/curu-labs/vbot-controld)** 及本地终端/IDE 编程副驾 **`vcoder`** 协同工作：
+- **VBot (`vbot-app` + `vbot-controld`)** 承载 7×24 日常办公、跨 SaaS 应用（飞书 / Plane / Confluence）协同、轻量办公 VM 与统一审批收件箱；
 - 当办公同事或研发人员发起**仓库级代码开发、Bug 修复、全量编译单测与 PR 提审**任务时，交由 **`vcoder-cloud`** 按需唤醒用户在既有 K8s Coder 集群中的**常驻主力 Workspace**，并在物理锁定的独立 **Git Worktree** 内完成编码与验证。
 
 ## 核心架构特性
