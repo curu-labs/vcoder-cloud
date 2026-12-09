@@ -10,9 +10,9 @@
 
 ## 核心架构特性
 
-1. **Go SWE 控制面（`cmd/vcoder-cloudd`）+ 权威 Rust 执行引擎（`crates/vcoder-*`）**：
-   - 控制面托管 1:1 CLI-Parity SWE Agent Loop、`Explore / Plan` 代码子代理、`StuckDetector` 死循环检测、`ObservationMasking`、`TurnCheckpoint` 零协程审批挂起与零密钥 `gitforge` PR 发布；
-   - Coder Workspace Pod 内仅由 `coder_script (run_on_start = true)` 自启动零外部依赖的静态单二进制 **`vcoder-runner`**（出站反向 WSS 连接，无需暴露入站端口，容器内零模型密钥与零永久 Git PAT）。
+1. **Go SWE 控制面（`cmd/vcoder-cloudd`）+ 共享 Agent 内核（[`agent-core`](https://github.com/curu-labs/agent-core)）**：
+   - Agent Loop、`Explore / Plan` 代码子代理、`StuckDetector` 死循环检测、`ObservationMasking`、`TurnCheckpoint` 零协程审批挂起等内核能力来自 `agent-core`（版本见 `go.mod`），与 `vbot-controld` 共用同一份代码；本仓以 `Scenario = swe` 接入（编程提示词、CLI-Parity 工具集与编程压缩提示词），并负责任务编排与零密钥 `gitforge` PR 发布；
+   - Coder Workspace Pod 内仅由 `coder_script (run_on_start = true)` 自启动零外部依赖的静态单二进制 **`vcoder-runner`**（同样来自 `agent-core` 的 Releases；出站反向 WSS 连接，无需暴露入站端口，容器内零模型密钥与零永久 Git PAT）。
 2. **个人 Coder 授权与无损唤醒（`internal/coder`）**：
    - 使用用户个人授权的 `Coder-Session-Token` 调用 Coder `/api/v2`，仅查询与唤醒（`transition: "start"`）用户既有常驻主力 Workspace，绝不擅自创建或销毁用户开发环境。
 3. **主力工作区物理防踩踏（Locked Git Worktree Confinement）**：
@@ -23,13 +23,10 @@
 ## 构建与测试
 
 ```bash
-# 1. 构建并测试权威 Rust 执行器工作区 (vcoder-runner)
-cargo test --locked --workspace --manifest-path crates/Cargo.toml
-cargo build --release --locked --manifest-path crates/Cargo.toml -p vcoder-runner
-
-# 2. 运行 Go 云端 SWE 控制面测试与构建
 go test -count=1 -race ./...
 go build -o bin/vcoder-cloudd ./cmd/vcoder-cloudd
 ```
+
+Agent 内核与 `vcoder-runner` 的修改请提交到 [`agent-core`](https://github.com/curu-labs/agent-core)，发版后在本仓 `go get github.com/curu-labs/agent-core@<版本>` 升级。
 
 基于 [MIT License](LICENSE) 开源。

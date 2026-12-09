@@ -14,16 +14,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/loop"
+	"github.com/curu-labs/agent-core/policy"
+	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/agent-core/runner"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vcoder-cloud/internal/coder"
 	"github.com/curu-labs/vcoder-cloud/internal/ecosystem"
 	"github.com/curu-labs/vcoder-cloud/internal/gitforge"
-	"github.com/curu-labs/vcoder-cloud/internal/llm"
-	"github.com/curu-labs/vcoder-cloud/internal/loop"
-	"github.com/curu-labs/vcoder-cloud/internal/policy"
-	"github.com/curu-labs/vcoder-cloud/internal/protocol"
-	"github.com/curu-labs/vcoder-cloud/internal/runner"
-	"github.com/curu-labs/vcoder-cloud/internal/session"
-	"github.com/curu-labs/vcoder-cloud/internal/tenant"
 	"github.com/google/uuid"
 )
 
@@ -167,6 +167,8 @@ func (s *Service) ResolveSessionBot(_ context.Context, sessionID string) (loop.B
 		Name:           "VCoder Cloud SWE Agent",
 		Role:           "swe",
 		ToolsAllowlist: allow,
+		// Coding tasks keep the CLI-parity prompt, tool catalogue and compaction.
+		Scenario: loop.ScenarioSWE,
 	}, true
 }
 
@@ -179,8 +181,8 @@ func (s *Service) ForgetMemory(context.Context, tenant.Principal, string, string
 func (s *Service) RegisterWakeup(context.Context, string, string, string, int, string, string) (string, error) {
 	return "", errors.New("not supported in vcoder-cloud task session")
 }
-func (s *Service) CheckBotDailyBudget(context.Context, string) error { return nil }
-func (s *Service) RecordBotUsage(context.Context, string, int, int)  {}
+func (s *Service) CheckBotDailyBudget(context.Context, string) error         { return nil }
+func (s *Service) RecordBotUsage(context.Context, string, string, llm.Usage) {}
 func (s *Service) DispatchCheckpointedDelegation(context.Context, tenant.Principal, string, string, string, loop.BotRuntimeProfile, json.RawMessage) error {
 	return errors.New("delegation is managed by VBot control plane")
 }

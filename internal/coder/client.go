@@ -29,18 +29,18 @@ type User struct {
 }
 
 type WorkspaceSummary struct {
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	OwnerName        string `json:"owner_name"`
-	TemplateName     string `json:"template_name,omitempty"`
-	TemplateDisplay  string `json:"template_display_name,omitempty"`
-	Status           string `json:"status"` // running | stopped | starting | stopping | failed | pending
-	AgentStatus      string `json:"agent_status,omitempty"`
-	RunnerID         string `json:"runner_id"`
-	RunnerOnline     bool   `json:"runner_online"`
-	CoderWebIDEURL   string `json:"coder_web_ide_url"`
-	VSCodeRemoteURI  string `json:"vscode_remote_uri"`
-	LastUsedAt       string `json:"last_used_at,omitempty"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	OwnerName       string `json:"owner_name"`
+	TemplateName    string `json:"template_name,omitempty"`
+	TemplateDisplay string `json:"template_display_name,omitempty"`
+	Status          string `json:"status"` // running | stopped | starting | stopping | failed | pending
+	AgentStatus     string `json:"agent_status,omitempty"`
+	RunnerID        string `json:"runner_id"`
+	RunnerOnline    bool   `json:"runner_online"`
+	CoderWebIDEURL  string `json:"coder_web_ide_url"`
+	VSCodeRemoteURI string `json:"vscode_remote_uri"`
+	LastUsedAt      string `json:"last_used_at,omitempty"`
 }
 
 type ClientConfig struct {

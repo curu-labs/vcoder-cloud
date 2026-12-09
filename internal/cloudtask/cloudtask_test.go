@@ -10,13 +10,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/loop"
+	"github.com/curu-labs/agent-core/policy"
+	"github.com/curu-labs/agent-core/runner"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vcoder-cloud/internal/coder"
-	"github.com/curu-labs/vcoder-cloud/internal/llm"
-	"github.com/curu-labs/vcoder-cloud/internal/loop"
-	"github.com/curu-labs/vcoder-cloud/internal/policy"
-	"github.com/curu-labs/vcoder-cloud/internal/runner"
-	"github.com/curu-labs/vcoder-cloud/internal/session"
-	"github.com/curu-labs/vcoder-cloud/internal/tenant"
 )
 
 type mockLLM struct{}
@@ -130,5 +130,21 @@ func TestCloudTaskStoreAndCoderWakeAPI(t *testing.T) {
 	got, err := svc.Tasks.Get(context.Background(), alice, "vct_01")
 	if err != nil || got.Summary != "Fixed bug" {
 		t.Fatalf("unexpected Get task: %+v err=%v", got, err)
+	}
+}
+
+// Cloud SWE task sessions must run the agent-core engine in the SWE scenario;
+// an empty Scenario would fall back to the office prompt and tool catalogue.
+func TestResolveSessionBotUsesSWEScenario(t *testing.T) {
+	s := &Service{taskBySess: map[string]string{"sess_1": "task_1"}, sessionCred: map[string]taskSecretContext{}}
+	prof, ok := s.ResolveSessionBot(context.Background(), "sess_1")
+	if !ok {
+		t.Fatal("expected task session to resolve as a bot session")
+	}
+	if prof.Scenario != loop.ScenarioSWE || prof.EffectiveScenario() != loop.ScenarioSWE {
+		t.Fatalf("Scenario = %q, want %q", prof.Scenario, loop.ScenarioSWE)
+	}
+	if _, ok := s.ResolveSessionBot(context.Background(), "unknown"); ok {
+		t.Fatal("non-task session must not resolve as a bot session")
 	}
 }

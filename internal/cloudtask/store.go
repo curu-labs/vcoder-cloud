@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/vcoder-cloud/internal/tenant"
+	"github.com/curu-labs/agent-core/tenant"
 )
 
 var ErrTaskNotFound = errors.New("cloud coding task not found")

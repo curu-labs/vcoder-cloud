@@ -12,15 +12,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/curu-labs/agent-core/cluster"
+	"github.com/curu-labs/agent-core/llm"
+	"github.com/curu-labs/agent-core/loop"
+	"github.com/curu-labs/agent-core/policy"
+	"github.com/curu-labs/agent-core/runner"
+	"github.com/curu-labs/agent-core/session"
+	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vcoder-cloud/internal/cloudtask"
-	"github.com/curu-labs/vcoder-cloud/internal/cluster"
 	"github.com/curu-labs/vcoder-cloud/internal/coder"
-	"github.com/curu-labs/vcoder-cloud/internal/llm"
-	"github.com/curu-labs/vcoder-cloud/internal/loop"
-	"github.com/curu-labs/vcoder-cloud/internal/policy"
-	"github.com/curu-labs/vcoder-cloud/internal/runner"
-	"github.com/curu-labs/vcoder-cloud/internal/session"
-	"github.com/curu-labs/vcoder-cloud/internal/tenant"
 )
 
 func envOr(key, fallback string) string {

@@ -10,19 +10,8 @@ permissions:
   contents: read
 
 jobs:
-  rust-runner:
-    name: Rust Execution Engine (vcoder-runner)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates
-      - run: cargo test --locked --workspace --manifest-path crates/Cargo.toml
-
   go-cloud:
-    name: Go SWE Cloud Engine (-race)
+    name: Go SWE Cloud Control Plane (-race)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,5 +19,10 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      # The Agent Loop engine and the vcoder-runner executor come from
+      # github.com/curu-labs/agent-core (version pinned in go.mod) and are tested there.
       - run: go test -count=1 -race ./...
       - run: go build -o bin/vcoder-cloudd ./cmd/vcoder-cloudd
