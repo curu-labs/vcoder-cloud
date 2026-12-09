@@ -1,5 +1,7 @@
-# Owners follow TEAM_OWNERSHIP.md §4. The Agent core lives in curu-labs/agent-core;
-# bumping its version in go.mod also needs 夏宇航's review.
-*        @weank1984
-/go.mod  @weank1984 @xyh-123
-/go.sum  @weank1984 @xyh-123
+# Owners follow TEAM_OWNERSHIP.md §4 (聂 @weank1984, 吴 @BigJinBigJin, 夏宇航 @xyh-123).
+# 聂 owns the service layer and 吴 reviews it so the later hand-over stays smooth.
+# The Agent core lives in curu-labs/agent-core; bumping its version in go.mod also
+# requests 夏宇航's review.
+*        @weank1984 @BigJinBigJin
+/go.mod  @weank1984 @BigJinBigJin @xyh-123
+/go.sum  @weank1984 @BigJinBigJin @xyh-123
