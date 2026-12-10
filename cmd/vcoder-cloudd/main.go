@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/curu-labs/agent-core/cluster"
-	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
 	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/runner"
@@ -70,11 +69,9 @@ func main() {
 		log.Fatalf("open session store: %v", err)
 	}
 
-	var provider llm.Provider
-	if apiKey := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")); apiKey != "" {
-		provider = cloudtask.NewLLMProvider("anthropic", os.Getenv("ANTHROPIC_BASE_URL"), apiKey)
-	} else if oaiKey := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); oaiKey != "" {
-		provider = cloudtask.NewLLMProvider("openai", os.Getenv("OPENAI_BASE_URL"), oaiKey)
+	provider, providerKind, err := cloudtask.LLMProviderFromEnv(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	authn := tenant.NewAuthenticator(*jwtSecret)
@@ -115,7 +112,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("[vcoder-cloudd] listening on %s (coder_url=%s)", *addr, *coderURL)
+		log.Printf("[vcoder-cloudd] listening on %s (coder_url=%s, llm_provider=%s)", *addr, *coderURL, providerKind)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("listen: %v", err)
 		}
