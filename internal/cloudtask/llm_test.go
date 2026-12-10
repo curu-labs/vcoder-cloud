@@ -54,4 +54,18 @@ func TestLLMProviderFromEnv(t *testing.T) {
 	if oai, ok := p.(*llm.OpenAICompatibleProvider); kind != "openai" || !ok || oai.BaseURL != "https://o.example" {
 		t.Fatalf("openai by key = %+v %q", p, kind)
 	}
+
+	// Standalone VCODER_* variables take precedence over legacy VBOT_* variables.
+	p, kind, err = from(map[string]string{
+		"VCODER_LLM_PROVIDER": "anthropic",
+		"VCODER_LLM_BASE_URL": "https://vcoder-gw.example",
+		"VCODER_AUTH_TOKEN":   "vc-bearer-tok",
+		"VBOT_LLM_PROVIDER":   "openai",
+	})
+	if anth, ok := p.(*llm.AnthropicProvider); err != nil || kind != "anthropic" || !ok || anth.BaseURL != "https://vcoder-gw.example" || anth.APIKey != "vc-bearer-tok" || !anth.UseBearerAuth {
+		t.Fatalf("vcoder standalone provider = %+v %q %v", p, kind, err)
+	}
+	if _, err := NewSafeUserLLMProvider("openai", "http://169.254.169.254/latest/meta-data", "sk-x", false); err == nil {
+		t.Fatal("expected SSRF check to block metadata IP on user BYOK llm_base_url")
+	}
 }

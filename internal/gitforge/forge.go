@@ -32,16 +32,15 @@ type PullRequestFile struct {
 }
 
 type PullRequestView struct {
-	Number       int                 `json:"number"`
-	Title        string              `json:"title"`
-	State        string              `json:"state"`
-	HTMLURL      string              `json:"html_url"`
-	Author       string              `json:"author"`
-	BaseBranch   string              `json:"base_branch"`
-	HeadBranch   string              `json:"head_branch"`
-	Body         string              `json:"body"`
-	Files        []PullRequestFile   `json:"files"`
-	PriorThreads []PriorReviewThread `json:"prior_threads,omitempty"`
+	Number     int               `json:"number"`
+	Title      string            `json:"title"`
+	State      string            `json:"state"`
+	HTMLURL    string            `json:"html_url"`
+	Author     string            `json:"author"`
+	BaseBranch string            `json:"base_branch"`
+	HeadBranch string            `json:"head_branch"`
+	Body       string            `json:"body"`
+	Files      []PullRequestFile `json:"files"`
 }
 
 type InlineReviewComment struct {
@@ -241,19 +240,16 @@ func (c *Client) FetchPullRequest(ctx context.Context, conn ecosystem.AppConnect
 	filesURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/files", base, url.PathEscape(owner), url.PathEscape(name), prNumber)
 	_ = c.doJSON(ctx, conn, secret, http.MethodGet, filesURL, nil, &filesResp)
 
-	priorThreads, _ := c.ListUnresolvedReviewThreads(ctx, conn, secret, repo, prNumber)
-
 	return PullRequestView{
-		Number:       prResp.Number,
-		Title:        prResp.Title,
-		State:        prResp.State,
-		HTMLURL:      prResp.HTMLURL,
-		Author:       prResp.User.Login,
-		BaseBranch:   prResp.Base.Ref,
-		HeadBranch:   prResp.Head.Ref,
-		Body:         prResp.Body,
-		Files:        filesResp,
-		PriorThreads: priorThreads,
+		Number:     prResp.Number,
+		Title:      prResp.Title,
+		State:      prResp.State,
+		HTMLURL:    prResp.HTMLURL,
+		Author:     prResp.User.Login,
+		BaseBranch: prResp.Base.Ref,
+		HeadBranch: prResp.Head.Ref,
+		Body:       prResp.Body,
+		Files:      filesResp,
 	}, nil
 }
 

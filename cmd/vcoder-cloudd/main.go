@@ -8,18 +8,21 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/curu-labs/agent-core/cluster"
+	coreeco "github.com/curu-labs/agent-core/ecosystem"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
 	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vcoder-cloud/internal/cloudtask"
 	"github.com/curu-labs/vcoder-cloud/internal/coder"
+	"github.com/curu-labs/vcoder-cloud/internal/ecosystem"
+	"github.com/curu-labs/vcoder-cloud/internal/storage"
+	storageredis "github.com/curu-labs/vcoder-cloud/internal/storage/redis"
 )
 
 func envOr(key, fallback string) string {
@@ -29,26 +32,45 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+func envIntOr(key string, fallback int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
 func main() {
 	addr := flag.String("addr", envOr("VCODER_CLOUD_ADDR", ":8788"), "HTTP/WebSocket listen address")
 	pgDSN := flag.String("pg-dsn", os.Getenv("VCODER_PG_DSN"), "PostgreSQL DSN for multi-pod clusters")
 	dbPath := flag.String("db", envOr("VCODER_DB_PATH", "./vcoder-cloud.sqlite"), "SQLite path when -pg-dsn is unset")
+	tablePrefix := flag.String("table-prefix", envOr("VCODER_TABLE_PREFIX", "vcoder_"), "SQL table namespace prefix for vcoder-cloud")
 	redisAddr := flag.String("redis-addr", os.Getenv("VCODER_REDIS_ADDR"), "Optional Redis host:port")
 	redisPass := flag.String("redis-pass", os.Getenv("VCODER_REDIS_PASS"), "Optional Redis password")
+	redisDB := flag.Int("redis-db", envIntOr("VCODER_REDIS_DB", 0), "Optional Redis logical DB index")
+	redisPrefix := flag.String("redis-prefix", envOr("VCODER_REDIS_PREFIX", "vcoder_cloud:"), "Redis key namespace prefix")
 	podID := flag.String("pod-id", envOr("POD_NAME", "vcoder-cloudd-0"), "Pod identifier")
 	podPeerURL := flag.String("pod-peer-url", os.Getenv("VCODER_POD_PEER_URL"), "Internal peer HTTP URL")
 	jwtSecret := flag.String("jwt-secret", os.Getenv("VCODER_JWT_SECRET"), "HMAC-SHA256 JWT secret")
-	internalSecret := flag.String("internal-secret", os.Getenv("VCODER_INTERNAL_SECRET"), "Shared peer forward secret")
-	serviceToken := flag.String("service-token", os.Getenv("VCODER_SERVICE_TOKEN"), "Shared service token for VBot -> vcoder-cloud task dispatch")
-	coderURL := flag.String("coder-url", os.Getenv("VCODER_CODER_URL"), "Trusted cluster Coder base URL (e.g. http://coder.coder.svc.cluster.local)")
+	masterKey := flag.String("master-key", os.Getenv("VCODER_MASTER_KEY"), "AES-256-GCM master key for at-rest task secrets")
+	internalSecret := flag.String("internal-secret", envOr("VCODER_CLOUD_INTERNAL_SECRET", os.Getenv("VCODER_INTERNAL_SECRET")), "Shared peer forward secret for vcoder-cloudd pods")
+	serviceToken := flag.String("service-token", os.Getenv("VCODER_SERVICE_TOKEN"), "Shared service token for external task dispatchers")
+	coderURL := flag.String("coder-url", os.Getenv("VCODER_CODER_URL"), "Trusted cluster Coder base URL")
 	publicWSURL := flag.String("public-ws-url", os.Getenv("VCODER_PUBLIC_WS_URL"), "Public/cluster WebSocket URL for Coder workspace vcoder-runner")
+	defaultModel := flag.String("default-model", cloudtask.DefaultModelFromEnv(os.Getenv), "Default SWE model ID")
 	maxIter := flag.Int("max-iterations", 40, "Maximum SWE loop iterations per coding task")
 	flag.Parse()
 
 	var hotBus cluster.EventBus
 	var runnerDir cluster.RunnerDirectory
 	if strings.TrimSpace(*redisAddr) != "" {
-		rb := cluster.NewRedisClusterBackend(*redisAddr, *redisPass)
+		rb := storageredis.NewBackendWithOptions(storageredis.Options{
+			Addr:      *redisAddr,
+			Password:  *redisPass,
+			DB:        *redisDB,
+			KeyPrefix: *redisPrefix,
+		})
 		hotBus = rb
 		runnerDir = rb
 	} else {
@@ -56,17 +78,19 @@ func main() {
 		runnerDir = cluster.NewMemoryRunnerDirectory()
 	}
 
-	var (
-		store session.Store
-		err   error
-	)
-	if strings.TrimSpace(*pgDSN) != "" {
-		store, err = session.NewPostgresStore(*pgDSN, hotBus)
-	} else {
-		store, err = session.NewSQLiteStoreWithBus(*dbPath, hotBus)
-	}
+	db, dialect, err := storage.OpenDatabase(*pgDSN, *dbPath)
 	if err != nil {
-		log.Fatalf("open session store: %v", err)
+		log.Fatalf("open database: %v", err)
+	}
+	defer db.Close()
+
+	store, err := storage.NewWithOptions(db, dialect, hotBus, storage.Options{TablePrefix: *tablePrefix})
+	if err != nil {
+		log.Fatalf("init session store: %v", err)
+	}
+	taskStore, err := cloudtask.NewTaskStore(db, dialect == storage.DialectPostgres)
+	if err != nil {
+		log.Fatalf("init task store: %v", err)
 	}
 
 	provider, providerKind, err := cloudtask.LLMProviderFromEnv(os.Getenv)
@@ -86,21 +110,32 @@ func main() {
 		MaxConcurrentTurnsPerUser: 5,
 		MaxTokensPerMinutePerUser: 400_000,
 	})
-	eng := loop.NewEngine(store, hub, policy.NewBroker(), provider, loop.Config{
-		MaxIterations: *maxIter,
-		Limiter:       lim,
-	})
-
 	coderCli := coder.NewClient(coder.ClientConfig{
 		TrustedBaseURL: *coderURL,
 	})
-	svc, err := cloudtask.NewService(store, hub, eng, authn, coderCli, false)
+	svc, err := cloudtask.NewService(store, taskStore, hub, nil, authn, coderCli, false)
 	if err != nil {
 		log.Fatalf("init cloudtask service: %v", err)
 	}
+	svc.Vault = ecosystem.NewVault(*masterKey)
+	svc.WebSearch = coreeco.NewWebSearchFromEnvOptions(coreeco.WebSearchEnvOptions{
+		EnvPrefixes: []string{"VCODER"},
+		Getenv:      os.Getenv,
+	})
 	svc.ServiceToken = *serviceToken
 	svc.PublicWSURL = *publicWSURL
 	svc.TrustedCoderURL = *coderURL
+
+	eng, err := loop.NewEngine(store, hub, provider, loop.Config{
+		Profiles:      svc,
+		DefaultModel:  *defaultModel,
+		MaxIterations: *maxIter,
+		Limiter:       lim,
+	})
+	if err != nil {
+		log.Fatalf("init loop engine: %v", err)
+	}
+	svc.Engine = eng
 
 	srv := &http.Server{
 		Addr:              *addr,
@@ -112,7 +147,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("[vcoder-cloudd] listening on %s (coder_url=%s, llm_provider=%s)", *addr, *coderURL, providerKind)
+		log.Printf("[vcoder-cloudd] listening on %s (coder_url=%s, llm_provider=%s, table_prefix=%s)", *addr, *coderURL, providerKind, *tablePrefix)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("listen: %v", err)
 		}

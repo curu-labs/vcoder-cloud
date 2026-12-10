@@ -1,30 +1,43 @@
 package cloudtask
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
-	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
 
+	coreeco "github.com/curu-labs/agent-core/ecosystem"
 	"github.com/curu-labs/agent-core/llm"
 	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/policy"
+	"github.com/curu-labs/agent-core/profiles/coding"
 	"github.com/curu-labs/agent-core/protocol"
 	"github.com/curu-labs/agent-core/runner"
+	"github.com/curu-labs/agent-core/scenario"
 	"github.com/curu-labs/agent-core/session"
 	"github.com/curu-labs/agent-core/tenant"
 	"github.com/curu-labs/vcoder-cloud/internal/coder"
 	"github.com/curu-labs/vcoder-cloud/internal/ecosystem"
 	"github.com/curu-labs/vcoder-cloud/internal/gitforge"
 	"github.com/google/uuid"
+)
+
+const (
+	// ToolSWEProposePR is VCoder Cloud's zero-secret PR publishing service tool.
+	ToolSWEProposePR = "swe_propose_pr"
+
+	// VCoderSWEIdentity defines VCoder Cloud's standalone software-engineering persona.
+	VCoderSWEIdentity = "You are VCoder Cloud, an autonomous software engineering agent operating inside an isolated Git worktree."
 )
 
 var safeRepoPathRe = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
@@ -40,8 +53,8 @@ type CreateTaskRequest struct {
 	Prompt         string `json:"prompt"`
 	Model          string `json:"model,omitempty"`
 
-	// Optional task-scoped BYOK LLM & GitForge credentials delegated securely from VBot Vault
-	// (held strictly inside vcoder-cloudd control plane memory/Vault; NEVER sent to Coder Pod).
+	// Optional task-scoped BYOK LLM & GitForge credentials encrypted at rest via Vault
+	// inside vcoder-cloudd (NEVER sent to the Coder workspace container).
 	LLMProvider string `json:"llm_provider,omitempty"`
 	LLMBaseURL  string `json:"llm_base_url,omitempty"`
 	LLMAPIKey   string `json:"llm_api_key,omitempty"`
@@ -49,6 +62,10 @@ type CreateTaskRequest struct {
 	ForgeURL    string `json:"forge_url,omitempty"`
 	ForgeToken  string `json:"forge_token,omitempty"`
 	ForgeRepo   string `json:"forge_repo,omitempty"`
+
+	// Optional callback webhook notified when a task reaches a gate or terminal state.
+	WebhookURL    string `json:"webhook_url,omitempty"`
+	WebhookSecret string `json:"webhook_secret,omitempty"`
 }
 
 type PendingGateView struct {
@@ -67,12 +84,15 @@ type TaskDetailResponse struct {
 	PendingGate *PendingGateView `json:"pending_gate,omitempty"`
 }
 
-type taskSecretContext struct {
-	llmProvider llm.Provider
-	defaultMdl  string
-	forgeConn   ecosystem.AppConnection
-	forgeToken  string
-	forgeRepo   string
+type persistedTaskSecrets struct {
+	LLMProvider string `json:"llm_provider,omitempty"`
+	LLMBaseURL  string `json:"llm_base_url,omitempty"`
+	LLMAPIKey   string `json:"llm_api_key,omitempty"`
+	DefaultMdl  string `json:"default_model,omitempty"`
+	ForgeKind   string `json:"forge_kind,omitempty"`
+	ForgeURL    string `json:"forge_url,omitempty"`
+	ForgeToken  string `json:"forge_token,omitempty"`
+	ForgeRepo   string `json:"forge_repo,omitempty"`
 }
 
 type Service struct {
@@ -81,36 +101,26 @@ type Service struct {
 	Runners               *runner.Hub
 	Engine                *loop.Engine
 	Authn                 *tenant.Authenticator
+	Vault                 *ecosystem.Vault
 	Coder                 *coder.Client
 	Forge                 *gitforge.Client
+	WebSearch             *coreeco.WebSearchManager
 	ServiceToken          string
 	PublicWSURL           string
 	TrustedCoderURL       string
 	AllowPrivateEndpoints bool
 	RunnerReadyTimeout    time.Duration
-
-	mu          sync.RWMutex
-	taskBySess  map[string]string
-	sessionCred map[string]taskSecretContext
 }
 
 func NewService(
 	store session.Store,
+	tasks *TaskStore,
 	runners *runner.Hub,
 	engine *loop.Engine,
 	authn *tenant.Authenticator,
 	coderCli *coder.Client,
 	allowPrivate bool,
 ) (*Service, error) {
-	var tasks *TaskStore
-	if dbProv, ok := store.(interface{ Database() (*sql.DB, bool) }); ok {
-		db, pg := dbProv.Database()
-		ts, err := NewTaskStore(db, pg)
-		if err != nil {
-			return nil, err
-		}
-		tasks = ts
-	}
 	if authn == nil {
 		authn = tenant.NewAuthenticator("")
 	}
@@ -123,253 +133,327 @@ func NewService(
 		Runners:               runners,
 		Engine:                engine,
 		Authn:                 authn,
+		Vault:                 ecosystem.NewVault(""),
 		Coder:                 coderCli,
 		Forge:                 gitforge.NewClient(allowPrivate),
 		AllowPrivateEndpoints: allowPrivate,
 		RunnerReadyTimeout:    30 * time.Second,
-		taskBySess:            make(map[string]string),
-		sessionCred:           make(map[string]taskSecretContext),
 	}
 	if engine != nil {
-		engine.SetBotHooks(svc)
+		if err := engine.SetProfiles(svc); err != nil {
+			return nil, err
+		}
 	}
 	return svc, nil
 }
 
-// --- `loop.BotHooks` & `loop.UserProviderResolver` implementation for SWE tasks ---
-
-func (s *Service) ResolveUserProvider(_ context.Context, caller tenant.Principal) (llm.Provider, string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, cred := range s.sessionCred {
-		if cred.llmProvider != nil {
-			return cred.llmProvider, cred.defaultMdl
-		}
+func (s *Service) vault() *ecosystem.Vault {
+	if s.Vault != nil {
+		return s.Vault
 	}
-	_ = caller
-	return nil, ""
+	return ecosystem.NewVault("")
 }
 
-func (s *Service) ResolveSessionBot(_ context.Context, sessionID string) (loop.BotRuntimeProfile, bool) {
-	s.mu.RLock()
-	taskID, ok := s.taskBySess[sessionID]
-	_, hasForge := s.sessionCred[sessionID]
-	s.mu.RUnlock()
-	if !ok {
-		return loop.BotRuntimeProfile{}, false
-	}
-	var allow []string
-	if hasForge {
-		allow = nil // full CLIParity SWE toolset + forge PR tools
-	}
-	return loop.BotRuntimeProfile{
-		BotID:          taskID,
-		Name:           "VCoder Cloud SWE Agent",
-		Role:           "swe",
-		ToolsAllowlist: allow,
-		// Coding tasks keep the CLI-parity prompt, tool catalogue and compaction.
-		Scenario: loop.ScenarioSWE,
-	}, true
-}
-
-func (s *Service) SaveMemory(context.Context, tenant.Principal, string, string) (string, error) {
-	return "", errors.New("not supported in vcoder-cloud task session")
-}
-func (s *Service) ForgetMemory(context.Context, tenant.Principal, string, string) error {
-	return errors.New("not supported in vcoder-cloud task session")
-}
-func (s *Service) RegisterWakeup(context.Context, string, string, string, int, string, string) (string, error) {
-	return "", errors.New("not supported in vcoder-cloud task session")
-}
-func (s *Service) CheckBotDailyBudget(context.Context, string) error         { return nil }
-func (s *Service) RecordBotUsage(context.Context, string, string, llm.Usage) {}
-func (s *Service) DispatchCheckpointedDelegation(context.Context, tenant.Principal, string, string, string, loop.BotRuntimeProfile, json.RawMessage) error {
-	return errors.New("delegation is managed by VBot control plane")
-}
-func (s *Service) EnsureRunnerAwake(context.Context, string, string, string) error { return nil }
-
-func (s *Service) MarkBotTurnFinished(ctx context.Context, sessionID string, _ uint64, _ bool) {
-	s.syncTaskFromSession(ctx, sessionID, TaskCompleted, "")
-}
-
-func (s *Service) OnBotTurnTerminated(ctx context.Context, sessionID, _ string, status session.TurnStatus) {
-	st := TaskFailed
-	if status == session.TurnCancelled {
-		st = TaskCancelled
-	}
-	s.syncTaskFromSession(ctx, sessionID, st, string(status))
-}
-
-func (s *Service) OnGateCreated(
-	ctx context.Context,
-	caller tenant.Principal,
-	sessionID, _, gateKind, _, _, _ string,
-	_ json.RawMessage,
-) {
+func (s *Service) loadTaskAndSecrets(ctx context.Context, ref scenario.SessionRef) (Task, persistedTaskSecrets, bool, error) {
 	if s.Tasks == nil {
-		return
+		return Task{}, persistedTaskSecrets{}, false, nil
 	}
-	s.mu.RLock()
-	taskID := s.taskBySess[sessionID]
-	s.mu.RUnlock()
-	if taskID == "" {
-		return
+	t, encSecrets, _, ok, err := s.Tasks.GetBySession(ctx, ref.SessionID, ref.OrgID, ref.UserID)
+	if err != nil || !ok {
+		return Task{}, persistedTaskSecrets{}, false, err
 	}
-	t, err := s.Tasks.Get(ctx, caller, taskID)
+	var sec persistedTaskSecrets
+	if encSecrets != "" {
+		plain, derr := s.vault().Decrypt(encSecrets)
+		if derr != nil {
+			return Task{}, persistedTaskSecrets{}, false, derr
+		}
+		_ = json.Unmarshal([]byte(plain), &sec)
+	}
+	return t, sec, true, nil
+}
+
+// --- `scenario.ProfileResolver` implementation for VCoder Cloud SWE tasks ---
+
+func (s *Service) Resolve(ctx context.Context, ref scenario.SessionRef) (*scenario.Profile, error) {
+	task, secrets, ok, err := s.loadTaskAndSecrets(ctx, ref)
 	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("vcoder-cloud: session %q is not bound to an authorized coding task", ref.SessionID)
+	}
+
+	var extra []scenario.Tool
+	rules := scenario.Rules{}
+	if strings.TrimSpace(secrets.ForgeToken) != "" {
+		extra = append(extra, s.sweProposePRTool(task))
+		rules.ProtectedPushReason = "direct git push to protected branch or force-push is forbidden; use swe_propose_pr for controlled branch PR publishing"
+	}
+
+	var wsTool *scenario.Tool
+	if s.WebSearch != nil {
+		wsTool = s.WebSearch.Tool(time.Now())
+	}
+
+	prof := coding.Profile(coding.Options{
+		Identity:   VCoderSWEIdentity,
+		HasPrimary: ref.PrimaryRunnerID != "",
+		WebSearch:  wsTool,
+		Extra:      extra,
+		Rules:      rules,
+	})
+	prof.Name = "swe"
+	prof.Models = &sweModelResolver{svc: s}
+	prof.Lifecycle = &sweLifecycle{svc: s}
+	return prof, nil
+}
+
+type sweModelResolver struct {
+	svc *Service
+}
+
+func (m *sweModelResolver) resolve(ctx context.Context, ref scenario.SessionRef) (llm.Provider, string, error) {
+	_, secrets, ok, err := m.svc.loadTaskAndSecrets(ctx, ref)
+	if err != nil {
+		return nil, "", err
+	}
+	if !ok || strings.TrimSpace(secrets.LLMAPIKey) == "" {
+		return nil, ref.Model, nil
+	}
+	prov, err := NewSafeUserLLMProvider(secrets.LLMProvider, secrets.LLMBaseURL, secrets.LLMAPIKey, m.svc.AllowPrivateEndpoints)
+	if err != nil {
+		return nil, "", err
+	}
+	mdl := strings.TrimSpace(ref.Model)
+	if mdl == "" {
+		mdl = strings.TrimSpace(secrets.DefaultMdl)
+	}
+	return prov, mdl, nil
+}
+
+func (m *sweModelResolver) Main(ctx context.Context, ref scenario.SessionRef) (llm.Provider, string, error) {
+	return m.resolve(ctx, ref)
+}
+
+func (m *sweModelResolver) Compact(ctx context.Context, ref scenario.SessionRef) (llm.Provider, string, error) {
+	return m.resolve(ctx, ref)
+}
+
+type sweLifecycle struct {
+	scenario.NopLifecycle
+	svc *Service
+}
+
+func (l *sweLifecycle) OnUsage(ctx context.Context, u scenario.UsageInfo) {
+	if l.svc.Tasks == nil {
 		return
 	}
-	if gateKind == "question" {
+	_ = l.svc.Tasks.AddUsage(ctx, u.Session.SessionID, u.Usage.InputTokens, u.Usage.OutputTokens)
+}
+
+func (l *sweLifecycle) OnGate(ctx context.Context, g scenario.GateInfo) {
+	if l.svc.Tasks == nil {
+		return
+	}
+	t, _, webhookSecEnc, ok, err := l.svc.Tasks.GetBySession(ctx, g.Session.SessionID, g.Session.OrgID, g.Session.UserID)
+	if err != nil || !ok {
+		return
+	}
+	if g.Kind == "question" {
 		t.Status = TaskAwaitingQuestion
 	} else {
 		t.Status = TaskAwaitingApproval
 	}
-	_ = s.Tasks.Save(ctx, t)
+	_ = l.svc.Tasks.Save(ctx, t)
+	l.svc.notifyTaskWebhookAsync(t, webhookSecEnc, "task.gate")
 }
 
-func (s *Service) ResolveBotCloudTools(_ context.Context, _ tenant.Principal, _ string, prof loop.BotRuntimeProfile) []llm.ToolSpec {
-	s.mu.RLock()
-	var hasForge bool
-	for sessID, tid := range s.taskBySess {
-		if tid == prof.BotID {
-			hasForge = s.sessionCred[sessID].forgeToken != ""
-			break
+func (l *sweLifecycle) OnTurnEnd(ctx context.Context, e scenario.TurnEnd) {
+	st := TaskCompleted
+	var lastErr string
+	switch e.Status {
+	case session.TurnCancelled:
+		st = TaskCancelled
+		lastErr = string(e.Status)
+	case session.TurnFailed:
+		st = TaskFailed
+		lastErr = l.svc.extractTurnFailureError(ctx, e.Session.SessionID, e.TurnID)
+	case session.TurnCompleted, session.TurnIdle:
+		st = TaskCompleted
+	default:
+		// Suspended on a gate/wait — OnGate already recorded awaiting_* status.
+		return
+	}
+	l.svc.syncTaskFromSession(ctx, e.Session, st, lastErr)
+}
+
+func (s *Service) extractTurnFailureError(ctx context.Context, sessionID, turnID string) string {
+	if s.Store == nil {
+		return "turn failed"
+	}
+	evts, err := s.Store.ListEventsSince(ctx, sessionID, 0)
+	if err == nil {
+		for i := len(evts) - 1; i >= 0; i-- {
+			if evts[i].Kind == "turn_failed" && (turnID == "" || evts[i].TurnID == turnID) {
+				var p struct {
+					Error string `json:"error"`
+				}
+				if json.Unmarshal(evts[i].Payload, &p) == nil && strings.TrimSpace(p.Error) != "" {
+					return strings.TrimSpace(p.Error)
+				}
+			}
 		}
 	}
-	s.mu.RUnlock()
-	if hasForge {
-		return []llm.ToolSpec{
-			{
-				Name:        loop.ToolSWEProposePR,
-				Description: "Collect changes in the isolated Coder Git Worktree and submit a single-card PR Diff approval to the user; once approved, vcoder-cloud creates a swe/* branch and opens the Pull Request without exposing Git tokens inside the Coder container.",
-				InputSchema: json.RawMessage(`{"type":"object","required":["title"],"properties":{"repo":{"type":"string","description":"owner/repo"},"base_branch":{"type":"string"},"branch_name":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"}}}`),
+	return "turn failed"
+}
+
+func (s *Service) sweProposePRTool(task Task) scenario.Tool {
+	return scenario.Tool{
+		Spec: llm.ToolSpec{
+			Name:        ToolSWEProposePR,
+			Description: "Collect changes in the isolated Coder Git Worktree and submit a single-card PR Diff approval to the user; once approved, vcoder-cloud creates a swe/* branch and opens the Pull Request without exposing Git tokens inside the Coder container.",
+			InputSchema: json.RawMessage(`{"type":"object","required":["title"],"properties":{"repo":{"type":"string","description":"owner/repo"},"base_branch":{"type":"string"},"branch_name":{"type":"string"},"commit_message":{"type":"string"},"title":{"type":"string"},"body":{"type":"string"}},"additionalProperties":false}`),
+		},
+		Effect: protocol.EffectExternal,
+		Handler: scenario.HandlerFuncs{
+			PrepareFunc: func(ctx context.Context, call scenario.ToolCall) (scenario.Preflight, error) {
+				runnerID := call.Session.PrimaryRunnerID
+				if runnerID == "" {
+					runnerID = task.RunnerID
+				}
+				summary, err := gitforge.CollectWorkspaceChanges(ctx, s.Runners, runnerID, call.Session.SessionID, false)
+				if err != nil {
+					return scenario.Preflight{}, err
+				}
+				if len(summary.ChangedFiles) == 0 && len(summary.DeletedFiles) == 0 {
+					return scenario.Preflight{}, errors.New("no uncommitted file changes detected in isolated worktree")
+				}
+				var in struct {
+					Repo          string `json:"repo"`
+					BaseBranch    string `json:"base_branch"`
+					BranchName    string `json:"branch_name"`
+					CommitMessage string `json:"commit_message"`
+					Title         string `json:"title"`
+					Body          string `json:"body"`
+				}
+				if err := json.Unmarshal(call.Arguments, &in); err != nil {
+					return scenario.Preflight{}, err
+				}
+				normBranch, err := gitforge.NormalizeSWEBranch(in.BranchName, task.TaskID)
+				if err != nil {
+					return scenario.Preflight{}, err
+				}
+				base := strings.TrimSpace(in.BaseBranch)
+				if base == "" {
+					base = task.BaseBranch
+				}
+				reason := fmt.Sprintf("Approve creating PR %q on %s -> %s (%d changed files)", in.Title, normBranch, base, len(summary.ChangedFiles))
+				if len(summary.SensitiveFiles) > 0 {
+					reason += fmt.Sprintf(" [sensitive paths: %s]", strings.Join(summary.SensitiveFiles, ", "))
+				}
+				preview := map[string]any{
+					"kind":            ToolSWEProposePR,
+					"repo":            in.Repo,
+					"base_branch":     base,
+					"branch_name":     normBranch,
+					"commit_message":  in.CommitMessage,
+					"title":           in.Title,
+					"body":            in.Body,
+					"changed_files":   summary.ChangedFiles,
+					"deleted_files":   summary.DeletedFiles,
+					"sensitive_files": summary.SensitiveFiles,
+					"diff_preview":    summary.DiffPreview,
+				}
+				return scenario.Preflight{
+					Effect:        protocol.EffectExternal,
+					AlwaysConfirm: true,
+					Reason:        reason,
+					Preview:       preview,
+				}, nil
 			},
-		}
+			ExecuteFunc: func(ctx context.Context, call scenario.ToolCall) (scenario.ToolResult, error) {
+				curTask, secrets, ok, err := s.loadTaskAndSecrets(ctx, call.Session)
+				if err != nil {
+					return scenario.ToolResult{Output: err.Error(), IsError: true}, nil
+				}
+				if !ok || strings.TrimSpace(secrets.ForgeToken) == "" {
+					return scenario.ToolResult{Output: "forge token is not configured for this coding task", IsError: true}, nil
+				}
+				runnerID := call.Session.PrimaryRunnerID
+				if runnerID == "" {
+					runnerID = curTask.RunnerID
+				}
+				changes, err := gitforge.CollectWorkspaceChanges(ctx, s.Runners, runnerID, call.Session.SessionID, true)
+				if err != nil {
+					return scenario.ToolResult{Output: err.Error(), IsError: true}, nil
+				}
+				var in struct {
+					Repo          string `json:"repo"`
+					BaseBranch    string `json:"base_branch"`
+					BranchName    string `json:"branch_name"`
+					CommitMessage string `json:"commit_message"`
+					Title         string `json:"title"`
+					Body          string `json:"body"`
+				}
+				_ = json.Unmarshal(call.Arguments, &in)
+				repo := strings.TrimSpace(in.Repo)
+				if repo == "" {
+					repo = secrets.ForgeRepo
+				}
+				base := strings.TrimSpace(in.BaseBranch)
+				if base == "" {
+					base = curTask.BaseBranch
+				}
+				commitMsg := strings.TrimSpace(in.CommitMessage)
+				if commitMsg == "" {
+					commitMsg = in.Title
+				}
+				fk := strings.ToLower(strings.TrimSpace(secrets.ForgeKind))
+				if fk == "" {
+					fk = ecosystem.ConnKindGitHub
+				}
+				conn := ecosystem.AppConnection{
+					Kind:        fk,
+					EndpointURL: strings.TrimSpace(secrets.ForgeURL),
+				}
+				res, err := s.Forge.PublishBranchAndCreatePR(ctx, conn, secrets.ForgeToken, gitforge.PublishPRInput{
+					Repo:          repo,
+					BaseBranch:    base,
+					BranchName:    in.BranchName,
+					CommitMessage: commitMsg,
+					Title:         in.Title,
+					Body:          in.Body,
+					Files:         changes.Mutations,
+				})
+				if err != nil {
+					return scenario.ToolResult{Output: "failed to publish PR: " + err.Error(), IsError: true}, nil
+				}
+				if s.Tasks != nil {
+					curTask.PRURL = res.HTMLURL
+					curTask.BranchName = res.BranchName
+					_ = s.Tasks.Save(ctx, curTask)
+				}
+				out, _ := json.Marshal(res)
+				return scenario.ToolResult{Output: string(out)}, nil
+			},
+		},
 	}
-	return nil
 }
 
-func (s *Service) PrepareBotCloudTool(
-	ctx context.Context,
-	_ tenant.Principal,
-	sessionID, _, runnerID string,
-	_ loop.BotRuntimeProfile,
-	toolName string,
-	rawArgs json.RawMessage,
-) (bool, policy.Verdict, string, any, error) {
-	if toolName != loop.ToolSWEProposePR {
-		return false, "", "", nil, nil
-	}
-	summary, err := gitforge.CollectWorkspaceChanges(ctx, s.Runners, runnerID, sessionID, false)
-	if err != nil {
-		return true, "", "", nil, err
-	}
-	if len(summary.ChangedFiles) == 0 && len(summary.DeletedFiles) == 0 {
-		return true, "", "", nil, errors.New("no uncommitted file changes detected in isolated worktree")
-	}
-	var in struct {
-		Repo       string `json:"repo"`
-		BaseBranch string `json:"base_branch"`
-		BranchName string `json:"branch_name"`
-		Title      string `json:"title"`
-		Body       string `json:"body"`
-	}
-	_ = json.Unmarshal(rawArgs, &in)
-	preview := map[string]any{
-		"kind":            "swe_propose_pr",
-		"repo":            in.Repo,
-		"base_branch":     in.BaseBranch,
-		"branch_name":     in.BranchName,
-		"title":           in.Title,
-		"body":            in.Body,
-		"changed_files":   summary.ChangedFiles,
-		"deleted_files":   summary.DeletedFiles,
-		"sensitive_files": summary.SensitiveFiles,
-		"diff_preview":    summary.DiffPreview,
-	}
-	return true, policy.VerdictAsk, fmt.Sprintf("Approve creating PR %q (%d changed files)", in.Title, len(summary.ChangedFiles)), preview, nil
-}
-
-func (s *Service) ExecuteBotCloudTool(
-	ctx context.Context,
-	caller tenant.Principal,
-	sessionID, _, runnerID string,
-	prof loop.BotRuntimeProfile,
-	toolName string,
-	rawArgs json.RawMessage,
-) (string, bool, bool, bool, error) {
-	if toolName != loop.ToolSWEProposePR {
-		return "", true, false, false, fmt.Errorf("unsupported cloud tool %s", toolName)
-	}
-	s.mu.RLock()
-	cred := s.sessionCred[sessionID]
-	s.mu.RUnlock()
-	if cred.forgeToken == "" {
-		return "forge token is not configured for this coding task", true, false, false, nil
-	}
-	changes, err := gitforge.CollectWorkspaceChanges(ctx, s.Runners, runnerID, sessionID, true)
-	if err != nil {
-		return err.Error(), true, false, false, nil
-	}
-	var in struct {
-		Repo       string `json:"repo"`
-		BaseBranch string `json:"base_branch"`
-		BranchName string `json:"branch_name"`
-		Title      string `json:"title"`
-		Body       string `json:"body"`
-	}
-	_ = json.Unmarshal(rawArgs, &in)
-	repo := strings.TrimSpace(in.Repo)
-	if repo == "" {
-		repo = cred.forgeRepo
-	}
-	res, err := s.Forge.PublishBranchAndCreatePR(ctx, cred.forgeConn, cred.forgeToken, gitforge.PublishPRInput{
-		Repo:          repo,
-		BaseBranch:    in.BaseBranch,
-		BranchName:    in.BranchName,
-		CommitMessage: in.Title,
-		Title:         in.Title,
-		Body:          in.Body,
-		Files:         changes.Mutations,
-	})
-	if err != nil {
-		return "failed to publish PR: " + err.Error(), true, false, false, nil
-	}
-	if s.Tasks != nil {
-		if t, gerr := s.Tasks.Get(ctx, caller, prof.BotID); gerr == nil {
-			t.PRURL = res.HTMLURL
-			t.BranchName = res.BranchName
-			_ = s.Tasks.Save(ctx, t)
-		}
-	}
-	out, _ := json.Marshal(res)
-	return string(out), false, false, false, nil
-}
-
-func (s *Service) syncTaskFromSession(ctx context.Context, sessionID string, status TaskStatus, lastErr string) {
+func (s *Service) syncTaskFromSession(ctx context.Context, ref scenario.SessionRef, status TaskStatus, lastErr string) {
 	if s.Tasks == nil || s.Store == nil {
 		return
 	}
-	meta, err := s.Store.GetSession(ctx, sessionID)
-	if err != nil {
-		return
-	}
-	caller := tenant.Principal{OrgID: meta.OrgID, UserID: meta.UserID}
-	s.mu.RLock()
-	taskID := s.taskBySess[sessionID]
-	s.mu.RUnlock()
-	if taskID == "" {
-		return
-	}
-	t, err := s.Tasks.Get(ctx, caller, taskID)
-	if err != nil {
+	t, _, webhookSecEnc, ok, err := s.Tasks.GetBySession(ctx, ref.SessionID, ref.OrgID, ref.UserID)
+	if err != nil || !ok {
 		return
 	}
 	t.Status = status
 	if lastErr != "" && status != TaskCompleted {
 		t.LastError = lastErr
 	}
-	if chain, cerr := s.Store.ProjectActiveChain(ctx, sessionID); cerr == nil {
+	if chain, cerr := s.Store.ProjectActiveChain(ctx, ref.SessionID); cerr == nil {
 		for i := len(chain) - 1; i >= 0; i-- {
 			if chain[i].Role == session.RoleAssistant {
 				for _, blk := range chain[i].Blocks {
@@ -385,6 +469,49 @@ func (s *Service) syncTaskFromSession(ctx context.Context, sessionID string, sta
 		}
 	}
 	_ = s.Tasks.Save(ctx, t)
+	s.notifyTaskWebhookAsync(t, webhookSecEnc, "task.updated")
+}
+
+func (s *Service) notifyTaskWebhookAsync(t Task, webhookSecretEnc, eventKind string) {
+	u := strings.TrimSpace(t.WebhookURL)
+	if u == "" {
+		return
+	}
+	if _, err := ecosystem.ValidateExternalEndpoint(u, s.AllowPrivateEndpoints); err != nil {
+		return
+	}
+	var secret string
+	if webhookSecretEnc != "" {
+		secret, _ = s.vault().Decrypt(webhookSecretEnc)
+	}
+	body, err := json.Marshal(map[string]any{
+		"event":        eventKind,
+		"timestamp_ms": time.Now().UnixMilli(),
+		"task":         t,
+	})
+	if err != nil {
+		return
+	}
+	hc := ecosystem.NewSafeHTTPClient(10*time.Second, s.AllowPrivateEndpoints)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-VCoder-Event", eventKind)
+		if secret != "" {
+			mac := hmac.New(sha256.New, []byte(secret))
+			mac.Write(body)
+			req.Header.Set("X-VCoder-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		}
+		resp, err := hc.Do(req)
+		if err == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+	}()
 }
 
 // --- HTTP API Handlers ---
@@ -583,6 +710,19 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		writeJSONError(w, http.StatusBadRequest, "invalid base_branch")
 		return
 	}
+	if strings.TrimSpace(req.LLMBaseURL) != "" {
+		if _, err := ecosystem.ValidateExternalEndpoint(req.LLMBaseURL, s.AllowPrivateEndpoints); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid llm_base_url: "+err.Error())
+			return
+		}
+	}
+	webhookURL := strings.TrimSpace(req.WebhookURL)
+	if webhookURL != "" {
+		if _, err := ecosystem.ValidateExternalEndpoint(webhookURL, s.AllowPrivateEndpoints); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid webhook_url: "+err.Error())
+			return
+		}
+	}
 
 	shortID := strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 	taskID := "vct_" + shortID
@@ -604,7 +744,6 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		coderBase = s.TrustedCoderURL
 	}
 
-	// If personal Coder token is supplied, verify / auto-wake the user's persistent Coder Workspace first
 	if strings.TrimSpace(req.CoderToken) != "" {
 		ws, _, werr := s.Coder.EnsureWorkspaceRunning(r.Context(), coderBase, req.CoderToken, owner, wsName)
 		if werr != nil {
@@ -631,7 +770,7 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		UserID:         caller.UserID,
 		RunnerID:       runnerID,
 		Model:          strings.TrimSpace(req.Model),
-		PermissionMode: protocol.PermissionModeAutoEdit,
+		PermissionMode: protocol.PermissionModeDefault,
 	})
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "create session: "+err.Error())
@@ -656,38 +795,43 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		Status:          TaskPreparingWorktree,
 		CoderWebIDEURL:  webIDE,
 		VSCodeRemoteURI: vscodeURI,
+		WebhookURL:      webhookURL,
 	}
 	if err := s.Tasks.Save(r.Context(), task); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "save task: "+err.Error())
 		return
 	}
 
-	// Register in-memory session -> task & optional delegated credentials
-	var cred taskSecretContext
-	if strings.TrimSpace(req.LLMAPIKey) != "" {
-		cred.llmProvider = NewLLMProvider(req.LLMProvider, req.LLMBaseURL, req.LLMAPIKey)
-		cred.defaultMdl = strings.TrimSpace(req.Model)
-	}
-	if strings.TrimSpace(req.ForgeToken) != "" {
-		fk := strings.ToLower(strings.TrimSpace(req.ForgeKind))
-		if fk == "" {
-			fk = ecosystem.ConnKindGitHub
+	// Persist encrypted task-scoped credentials in SQL so any replica can execute/resume turns safely.
+	var encSecrets, encWebhookSec string
+	if strings.TrimSpace(req.LLMAPIKey) != "" || strings.TrimSpace(req.ForgeToken) != "" {
+		secPayload := persistedTaskSecrets{
+			LLMProvider: strings.TrimSpace(req.LLMProvider),
+			LLMBaseURL:  strings.TrimSpace(req.LLMBaseURL),
+			LLMAPIKey:   strings.TrimSpace(req.LLMAPIKey),
+			DefaultMdl:  strings.TrimSpace(req.Model),
+			ForgeKind:   strings.TrimSpace(req.ForgeKind),
+			ForgeURL:    strings.TrimSpace(req.ForgeURL),
+			ForgeToken:  strings.TrimSpace(req.ForgeToken),
+			ForgeRepo:   strings.TrimSpace(req.ForgeRepo),
 		}
-		cred.forgeConn = ecosystem.AppConnection{
-			Kind:        fk,
-			EndpointURL: strings.TrimSpace(req.ForgeURL),
+		rawSec, _ := json.Marshal(secPayload)
+		encSecrets, err = s.vault().Encrypt(string(rawSec))
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "encrypt task credentials: "+err.Error())
+			return
 		}
-		cred.forgeToken = strings.TrimSpace(req.ForgeToken)
-		cred.forgeRepo = strings.TrimSpace(req.ForgeRepo)
 	}
-	s.mu.Lock()
-	s.taskBySess[sess.SessionID] = taskID
-	if cred.forgeToken != "" || cred.llmProvider != nil {
-		s.sessionCred[sess.SessionID] = cred
+	if strings.TrimSpace(req.WebhookSecret) != "" {
+		encWebhookSec, _ = s.vault().Encrypt(strings.TrimSpace(req.WebhookSecret))
 	}
-	s.mu.Unlock()
+	if encSecrets != "" || webhookURL != "" || encWebhookSec != "" {
+		if err := s.Tasks.SaveSecretsAndWebhook(r.Context(), caller, taskID, encSecrets, webhookURL, encWebhookSec); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "persist task credentials: "+err.Error())
+			return
+		}
+	}
 
-	// Wait for `vcoder-runner` in Coder Pod (`coder_script` autostart) and lock isolated Git Worktree
 	waitCtx, cancel := context.WithTimeout(r.Context(), s.RunnerReadyTimeout)
 	defer cancel()
 	runnerCtx := tenant.WithPrincipal(waitCtx, caller)
@@ -699,7 +843,6 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		return
 	}
 
-	// Best-effort read-only `git fetch origin` on primary repo directory before branching isolated worktree
 	if repoRel != "" {
 		fetchArgs, _ := json.Marshal(map[string]any{
 			"command": fmt.Sprintf("git -C %q fetch --quiet origin %q || true", repoRel, baseBranch),
@@ -707,7 +850,7 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		_, _ = s.Runners.ExecuteTool(runnerCtx, runnerID, protocol.ToolExecuteParams{
 			ExecutionID: "fetch_" + shortID,
 			SessionID:   sess.SessionID,
-			ToolName:    "Bash",
+			ToolName:    "bash.exec",
 			Arguments:   fetchArgs,
 			TimeoutMs:   20_000,
 		}, nil)
@@ -722,7 +865,7 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 	wtRes, err := s.Runners.ExecuteTool(runnerCtx, runnerID, protocol.ToolExecuteParams{
 		ExecutionID: "wt_" + shortID,
 		SessionID:   sess.SessionID,
-		ToolName:    "EnterWorktree",
+		ToolName:    "worktree.enter",
 		Arguments:   wtArgs,
 		TimeoutMs:   15_000,
 	}, nil)
@@ -738,7 +881,6 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		return
 	}
 
-	// Extract actual canonical worktree path for exact Coder Web IDE / VS Code deep link
 	if idx := strings.Index(wtRes.Output, "/"); idx >= 0 {
 		rest := wtRes.Output[idx:]
 		if sp := strings.Index(rest, " (branch "); sp > 0 {
@@ -751,7 +893,8 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 	task.Status = TaskRunning
 	_ = s.Tasks.Save(r.Context(), task)
 
-	if _, err := s.Engine.Submit(r.Context(), protocol.TurnSubmitParams{
+	submitCtx := tenant.WithPrincipal(r.Context(), caller)
+	if _, err := s.Engine.Submit(submitCtx, protocol.TurnSubmitParams{
 		SessionID: sess.SessionID,
 		Prompt:    req.Prompt,
 		Priority:  protocol.PriorityNext,
@@ -807,7 +950,13 @@ func (s *Service) handleTaskSubroute(w http.ResponseWriter, r *http.Request, cal
 		return
 	}
 
+	if len(parts) == 2 && parts[1] == "events" && r.Method == http.MethodGet {
+		s.handleTaskEventsSSE(w, r, t)
+		return
+	}
+
 	if len(parts) == 2 && r.Method == http.MethodPost {
+		callerCtx := tenant.WithPrincipal(r.Context(), caller)
 		switch parts[1] {
 		case "steer":
 			var req struct {
@@ -822,7 +971,7 @@ func (s *Service) handleTaskSubroute(w http.ResponseWriter, r *http.Request, cal
 			if prio == "" {
 				prio = protocol.PriorityNow
 			}
-			res, err := s.Engine.Submit(r.Context(), protocol.TurnSubmitParams{
+			res, err := s.Engine.Submit(callerCtx, protocol.TurnSubmitParams{
 				SessionID: t.SessionID,
 				Prompt:    req.Prompt,
 				Priority:  prio,
@@ -858,7 +1007,7 @@ func (s *Service) handleTaskSubroute(w http.ResponseWriter, r *http.Request, cal
 				gateID = cp.GateID
 			}
 			if cp.GateKind == "question" {
-				if err := s.Engine.RespondQuestion(r.Context(), protocol.QuestionRespondParams{
+				if err := s.Engine.RespondQuestion(callerCtx, protocol.QuestionRespondParams{
 					SessionID:  t.SessionID,
 					QuestionID: gateID,
 					Answers:    req.Answers,
@@ -871,7 +1020,7 @@ func (s *Service) handleTaskSubroute(w http.ResponseWriter, r *http.Request, cal
 				if dec == "" {
 					dec = protocol.ApprovalAllowOnce
 				}
-				if err := s.Engine.RespondApproval(r.Context(), protocol.ApprovalRespondParams{
+				if err := s.Engine.RespondApproval(callerCtx, protocol.ApprovalRespondParams{
 					SessionID:         t.SessionID,
 					ApprovalID:        gateID,
 					Decision:          dec,
@@ -888,7 +1037,7 @@ func (s *Service) handleTaskSubroute(w http.ResponseWriter, r *http.Request, cal
 			return
 
 		case "cancel":
-			ok := s.Engine.Cancel(r.Context(), t.SessionID)
+			ok := s.Engine.Cancel(callerCtx, t.SessionID)
 			t.Status = TaskCancelled
 			_ = s.Tasks.Save(r.Context(), t)
 			writeJSON(w, http.StatusOK, map[string]any{"cancelled": ok})
@@ -897,4 +1046,69 @@ func (s *Service) handleTaskSubroute(w http.ResponseWriter, r *http.Request, cal
 	}
 
 	writeJSONError(w, http.StatusNotFound, "unknown task route")
+}
+
+// handleTaskEventsSSE streams live session events (activity, text_delta, thinking_delta,
+// approval_requested, turn_completed, etc.) over standard Server-Sent Events so standalone
+// VCoder Cloud clients never need direct access to the internal database.
+func (s *Service) handleTaskEventsSSE(w http.ResponseWriter, r *http.Request, t Task) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeJSONError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	var afterSeq uint64
+	if raw := strings.TrimSpace(r.URL.Query().Get("after_seq")); raw != "" {
+		afterSeq, _ = strconv.ParseUint(raw, 10, 64)
+	} else if lastID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); lastID != "" {
+		afterSeq, _ = strconv.ParseUint(lastID, 10, 64)
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+
+	ch, unsub := s.Store.SubscribeEvents(t.SessionID)
+	defer unsub()
+
+	lastSent := afterSeq
+	if replay, err := s.Store.ListEventsSince(r.Context(), t.SessionID, afterSeq); err == nil {
+		for _, evt := range replay {
+			if evt.Seq <= lastSent {
+				continue
+			}
+			raw, _ := json.Marshal(evt)
+			_, _ = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", evt.Seq, evt.Kind, raw)
+			lastSent = evt.Seq
+		}
+	}
+	flusher.Flush()
+
+	if r.URL.Query().Get("replay_only") == "1" {
+		return
+	}
+
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-keepalive.C:
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
+		case evt, open := <-ch:
+			if !open {
+				return
+			}
+			if evt.Seq <= lastSent {
+				continue
+			}
+			raw, _ := json.Marshal(evt)
+			_, _ = fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", evt.Seq, evt.Kind, raw)
+			flusher.Flush()
+			lastSent = evt.Seq
+		}
+	}
 }

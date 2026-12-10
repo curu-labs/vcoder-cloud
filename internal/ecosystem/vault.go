@@ -27,10 +27,13 @@ type Vault struct {
 func NewVault(masterMaterial string) *Vault {
 	seed := strings.TrimSpace(masterMaterial)
 	if seed == "" {
-		seed = "vbot-local-dev-default-vault-seed-v1"
+		seed = "vcoder-cloud-local-dev-vault-seed-v1"
 	}
 	key := sha256.Sum256([]byte(seed))
 	block, err := aes.NewCipher(key[:])
+	for i := range key {
+		key[i] = 0
+	}
 	if err != nil {
 		panic(fmt.Sprintf("vault aes init: %v", err))
 	}
