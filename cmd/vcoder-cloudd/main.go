@@ -72,10 +72,9 @@ func main() {
 
 	var provider llm.Provider
 	if apiKey := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")); apiKey != "" {
-		p := llm.NewAnthropicProvider(apiKey, os.Getenv("ANTHROPIC_BASE_URL"))
-		provider = p
+		provider = cloudtask.NewLLMProvider("anthropic", os.Getenv("ANTHROPIC_BASE_URL"), apiKey)
 	} else if oaiKey := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); oaiKey != "" {
-		provider = llm.NewOpenAICompatibleProvider(oaiKey, os.Getenv("OPENAI_BASE_URL"))
+		provider = cloudtask.NewLLMProvider("openai", os.Getenv("OPENAI_BASE_URL"), oaiKey)
 	}
 
 	authn := tenant.NewAuthenticator(*jwtSecret)

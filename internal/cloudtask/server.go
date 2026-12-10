@@ -665,11 +665,7 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 	// Register in-memory session -> task & optional delegated credentials
 	var cred taskSecretContext
 	if strings.TrimSpace(req.LLMAPIKey) != "" {
-		if strings.EqualFold(strings.TrimSpace(req.LLMProvider), "openai") {
-			cred.llmProvider = llm.NewOpenAICompatibleProvider(strings.TrimSpace(req.LLMAPIKey), strings.TrimSpace(req.LLMBaseURL))
-		} else {
-			cred.llmProvider = llm.NewAnthropicProvider(strings.TrimSpace(req.LLMAPIKey), strings.TrimSpace(req.LLMBaseURL))
-		}
+		cred.llmProvider = NewLLMProvider(req.LLMProvider, req.LLMBaseURL, req.LLMAPIKey)
 		cred.defaultMdl = strings.TrimSpace(req.Model)
 	}
 	if strings.TrimSpace(req.ForgeToken) != "" {
