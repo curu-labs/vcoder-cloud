@@ -3,7 +3,7 @@ module github.com/curu-labs/vcoder-cloud
 go 1.26.2
 
 require (
-	github.com/curu-labs/agent-core v0.2.1
+	github.com/curu-labs/agent-core v0.3.0
 	github.com/google/uuid v1.6.0
 )
 
