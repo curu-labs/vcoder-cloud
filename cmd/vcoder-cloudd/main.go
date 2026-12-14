@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -61,6 +62,11 @@ func main() {
 	defaultModel := flag.String("default-model", cloudtask.DefaultModelFromEnv(os.Getenv), "Default SWE model ID")
 	maxIter := flag.Int("max-iterations", 40, "Maximum SWE loop iterations per coding task")
 	flag.Parse()
+
+	multiPod := strings.TrimSpace(*podPeerURL) != "" || strings.TrimSpace(*redisAddr) != ""
+	if err := checkSecrets(*jwtSecret, *masterKey, *internalSecret, *serviceToken, multiPod); err != nil {
+		log.Fatalf("[vcoder-cloudd] %v", err)
+	}
 
 	var hotBus cluster.EventBus
 	var runnerDir cluster.RunnerDirectory
@@ -157,4 +163,44 @@ func main() {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutCtx)
+}
+
+// minSecretBytes is the shortest accepted JWT, vault, internal peer, or service secret.
+const minSecretBytes = 32
+
+// checkSecrets fails closed at startup so vcoder-cloudd never boots with empty
+// dev defaults (which disable JWT verification or fall back to a hardcoded vault key)
+// and never reuses one key across distinct security boundaries.
+func checkSecrets(jwtSecret, masterKey, internalSecret, serviceToken string, multiPod bool) error {
+	jwtSecret = strings.TrimSpace(jwtSecret)
+	masterKey = strings.TrimSpace(masterKey)
+	internalSecret = strings.TrimSpace(internalSecret)
+	serviceToken = strings.TrimSpace(serviceToken)
+
+	if len(jwtSecret) < minSecretBytes {
+		return fmt.Errorf("-jwt-secret (VCODER_JWT_SECRET) must be at least %d bytes", minSecretBytes)
+	}
+	if len(masterKey) < minSecretBytes {
+		return fmt.Errorf("-master-key (VCODER_MASTER_KEY) must be at least %d bytes", minSecretBytes)
+	}
+	if masterKey == jwtSecret {
+		return errors.New("-master-key must differ from -jwt-secret")
+	}
+	if multiPod {
+		if len(internalSecret) < minSecretBytes {
+			return fmt.Errorf("-internal-secret (VCODER_CLOUD_INTERNAL_SECRET) must be at least %d bytes when cluster peer forwarding or Redis is configured", minSecretBytes)
+		}
+		if internalSecret == jwtSecret || internalSecret == masterKey {
+			return errors.New("-internal-secret must differ from -jwt-secret and -master-key")
+		}
+	}
+	if serviceToken != "" {
+		if len(serviceToken) < minSecretBytes {
+			return fmt.Errorf("-service-token (VCODER_SERVICE_TOKEN) must be at least %d bytes when set", minSecretBytes)
+		}
+		if serviceToken == jwtSecret || serviceToken == masterKey || (internalSecret != "" && serviceToken == internalSecret) {
+			return errors.New("-service-token must differ from -jwt-secret, -master-key, and -internal-secret")
+		}
+	}
+	return nil
 }

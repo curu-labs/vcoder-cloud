@@ -469,7 +469,13 @@ func (s *Service) syncTaskFromSession(ctx context.Context, ref scenario.SessionR
 		}
 	}
 	_ = s.Tasks.Save(ctx, t)
+	if status.IsTerminal() {
+		_ = s.Tasks.ClearSecrets(ctx, t.SessionID)
+	}
 	s.notifyTaskWebhookAsync(t, webhookSecEnc, "task.updated")
+	if status.IsTerminal() {
+		_ = s.Tasks.ClearWebhookSecret(ctx, t.SessionID)
+	}
 }
 
 func (s *Service) notifyTaskWebhookAsync(t Task, webhookSecretEnc, eventKind string) {
@@ -537,7 +543,11 @@ func (s *Service) requireCaller(next func(http.ResponseWriter, *http.Request, te
 	return func(w http.ResponseWriter, r *http.Request) {
 		svcTok := strings.TrimSpace(s.ServiceToken)
 		gotSvc := strings.TrimSpace(r.Header.Get("X-VCoder-Service-Token"))
-		if svcTok != "" && len(gotSvc) == len(svcTok) && subtle.ConstantTimeCompare([]byte(gotSvc), []byte(svcTok)) == 1 {
+		if gotSvc != "" {
+			if svcTok == "" || len(gotSvc) != len(svcTok) || subtle.ConstantTimeCompare([]byte(gotSvc), []byte(svcTok)) != 1 {
+				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
 			org := strings.TrimSpace(r.Header.Get("X-VCoder-Org-Id"))
 			usr := strings.TrimSpace(r.Header.Get("X-VCoder-User-Id"))
 			if org == "" || usr == "" {
@@ -548,6 +558,10 @@ func (s *Service) requireCaller(next func(http.ResponseWriter, *http.Request, te
 			return
 		}
 
+		if s.Authn == nil || !s.Authn.Enabled() {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
 		prin, err := s.Authn.VerifyBearer(r.Header.Get("Authorization"))
 		if err != nil || prin.RunnerID != "" {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
@@ -839,6 +853,8 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		task.Status = TaskFailed
 		task.LastError = fmt.Sprintf("coder workspace runner %q is not connected (ensure vcoder-runner is paired in ~/.vcoder/cloud-runner.env): %v", runnerID, err)
 		_ = s.Tasks.Save(r.Context(), task)
+		_ = s.Tasks.ClearSecrets(r.Context(), task.SessionID)
+		_ = s.Tasks.ClearWebhookSecret(r.Context(), task.SessionID)
 		writeJSONError(w, http.StatusGatewayTimeout, task.LastError)
 		return
 	}
@@ -877,6 +893,8 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		task.Status = TaskFailed
 		task.LastError = "isolated git worktree setup failed: " + strings.TrimSpace(errMsg)
 		_ = s.Tasks.Save(r.Context(), task)
+		_ = s.Tasks.ClearSecrets(r.Context(), task.SessionID)
+		_ = s.Tasks.ClearWebhookSecret(r.Context(), task.SessionID)
 		writeJSONError(w, http.StatusBadRequest, task.LastError)
 		return
 	}
@@ -902,6 +920,8 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		task.Status = TaskFailed
 		task.LastError = err.Error()
 		_ = s.Tasks.Save(r.Context(), task)
+		_ = s.Tasks.ClearSecrets(r.Context(), task.SessionID)
+		_ = s.Tasks.ClearWebhookSecret(r.Context(), task.SessionID)
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -959,6 +979,10 @@ func (s *Service) handleTaskSubroute(w http.ResponseWriter, r *http.Request, cal
 		callerCtx := tenant.WithPrincipal(r.Context(), caller)
 		switch parts[1] {
 		case "steer":
+			if t.Status.IsTerminal() {
+				writeJSONError(w, http.StatusConflict, "cannot steer a finished task")
+				return
+			}
 			var req struct {
 				Prompt   string                `json:"prompt"`
 				Priority protocol.TurnPriority `json:"priority"`
@@ -1040,6 +1064,10 @@ func (s *Service) handleTaskSubroute(w http.ResponseWriter, r *http.Request, cal
 			ok := s.Engine.Cancel(callerCtx, t.SessionID)
 			t.Status = TaskCancelled
 			_ = s.Tasks.Save(r.Context(), t)
+			_ = s.Tasks.ClearSecrets(r.Context(), t.SessionID)
+			if !ok {
+				_ = s.Tasks.ClearWebhookSecret(r.Context(), t.SessionID)
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"cancelled": ok})
 			return
 		}

@@ -27,6 +27,11 @@ const (
 	TaskCancelled         TaskStatus = "cancelled"
 )
 
+// IsTerminal reports whether the task has finished and no further turns should execute.
+func (s TaskStatus) IsTerminal() bool {
+	return s == TaskCompleted || s == TaskFailed || s == TaskCancelled
+}
+
 type Task struct {
 	TaskID          string     `json:"task_id"`
 	OrgID           string     `json:"org_id"`
@@ -200,6 +205,15 @@ func (s *TaskStore) ClearSecrets(ctx context.Context, sessionID string) error {
 	_, err := s.db.ExecContext(
 		ctx,
 		s.rebind(`UPDATE vcoder_cloud_tasks SET enc_secrets_json = '' WHERE session_id = ?`),
+		strings.TrimSpace(sessionID),
+	)
+	return err
+}
+
+func (s *TaskStore) ClearWebhookSecret(ctx context.Context, sessionID string) error {
+	_, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE vcoder_cloud_tasks SET webhook_secret_enc = '' WHERE session_id = ?`),
 		strings.TrimSpace(sessionID),
 	)
 	return err
