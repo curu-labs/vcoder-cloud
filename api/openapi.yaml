@@ -8,7 +8,7 @@ info:
     task events over SSE, exposes signed HMAC webhooks, and provides a
     zero-secret `/v1/llm-proxy` gateway for headless coding agents.
 servers:
-  - url: http://vcoder-cloudd.vcoder-system.svc.cluster.local:8788
+  - url: http://vcoder-cloudd.vbot-system.svc.cluster.local:8788
     description: Cluster-internal Kubernetes Service
 security:
   - BearerJWT: []
@@ -239,6 +239,36 @@ paths:
         "409":
           $ref: "#/components/responses/Conflict"
 
+  /v1/tasks/{taskID}/propose-pr:
+    post:
+      summary: Collect isolated worktree changes and publish a swe/* Pull Request zero-secret
+      parameters:
+        - $ref: "#/components/parameters/TaskID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                repo:
+                  type: string
+                base_branch:
+                  type: string
+                branch_name:
+                  type: string
+                commit_message:
+                  type: string
+                title:
+                  type: string
+                body:
+                  type: string
+      responses:
+        "200":
+          description: Created Pull Request metadata
+        "409":
+          $ref: "#/components/responses/Conflict"
+
   /v1/tasks/{taskID}/cancel:
     post:
       summary: Cancel an active or provisioning task and immediately clear task secrets
@@ -255,6 +285,14 @@ paths:
                 properties:
                   cancelled:
                     type: boolean
+
+  /v1/llm-proxy:
+    head:
+      summary: Unauthenticated startup connectivity probe used by headless vcoder CLI
+      security: []
+      responses:
+        "200":
+          description: Proxy endpoint reachable
 
   /v1/llm-proxy/v1/messages:
     post:

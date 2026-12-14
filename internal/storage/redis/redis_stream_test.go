@@ -13,8 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/cluster"
-	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/vcoder-cloud/internal/clibridge"
 )
 
 type streamRedis struct {
@@ -129,9 +128,15 @@ func (f *streamRedis) serve(conn net.Conn) {
 		} else {
 			respReply(conn, strconv.FormatUint(seq, 10))
 		}
+	case "SADD", "SREM", "PEXPIRE":
+		f.mu.Unlock()
+		respReply(conn, uint64(1))
+	case "SMEMBERS":
+		f.mu.Unlock()
+		respReply(conn, []any{})
 	case "EVAL":
 		if args[1] == refreshRouteScript || args[1] == deleteRouteScript {
-			var current cluster.RunnerRoute
+			var current clibridge.AgentRoute
 			raw, exists := f.routes[args[3]]
 			_ = json.Unmarshal([]byte(raw), &current)
 			match := exists && current.PodID == args[4] && current.LeaseID == args[5]
@@ -152,8 +157,21 @@ func (f *streamRedis) serve(conn net.Conn) {
 			f.mu.Unlock()
 			return
 		}
-		f.seq[args[3]]++
+		var explicit uint64
+		if len(args) >= 7 {
+			explicit, _ = strconv.ParseUint(args[6], 10, 64)
+		}
+		if explicit > 0 {
+			if explicit > f.seq[args[3]] {
+				f.seq[args[3]] = explicit
+			}
+		} else {
+			f.seq[args[3]]++
+		}
 		seq := f.seq[args[3]]
+		if explicit > 0 {
+			seq = explicit
+		}
 		f.streams[args[4]] = append(f.streams[args[4]], []any{fmt.Sprintf("%d-0", seq), []any{"e", args[5]}})
 		close(f.changed)
 		f.changed = make(chan struct{})
@@ -196,9 +214,13 @@ func TestRedisPeerSubscriptionPreservesSequenceAndCleansUp(t *testing.T) {
 	a := NewBackend(f.listener.Addr().String(), "")
 	b := NewBackend(f.listener.Addr().String(), "")
 	ctx := context.Background()
-	first, err := a.Publish(ctx, "s", "t", "text_delta", map[string]any{"text": "before", "empty": []string{}})
-	if err != nil {
+	firstPayload, _ := json.Marshal(map[string]any{"text": "before", "empty": []string{}})
+	if err := a.Publish(ctx, clibridge.AgentEvent{SessionID: "s", Kind: "text_delta", Payload: firstPayload}); err != nil {
 		t.Fatal(err)
+	}
+	firstSeq, err := a.LatestSequence(ctx, "s")
+	if err != nil || firstSeq != 1 {
+		t.Fatalf("first seq=%d err=%v", firstSeq, err)
 	}
 	chA, unsubA := a.Subscribe("s")
 	defer unsubA()
@@ -215,8 +237,8 @@ func TestRedisPeerSubscriptionPreservesSequenceAndCleansUp(t *testing.T) {
 			if i%2 == 0 {
 				backend = b
 			}
-			_, err := backend.Publish(ctx, "s", "t", "text_delta", map[string]int{"i": i})
-			errs <- err
+			p, _ := json.Marshal(map[string]int{"i": i})
+			errs <- backend.Publish(ctx, clibridge.AgentEvent{SessionID: "s", Kind: "text_delta", Payload: p})
 		}(i)
 	}
 	wg.Wait()
@@ -226,11 +248,11 @@ func TestRedisPeerSubscriptionPreservesSequenceAndCleansUp(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, ch := range []<-chan protocol.SessionEventParams{chA, chB} {
+	for _, ch := range []<-chan clibridge.AgentEvent{chA, chB} {
 		for i := 1; i <= count; i++ {
 			select {
 			case event := <-ch:
-				if event.Seq != first.Seq+uint64(i) {
+				if event.Seq != firstSeq+uint64(i) {
 					t.Fatalf("sequence was renumbered or lost: %+v at %d", event, i)
 				}
 			case <-time.After(3 * time.Second):
@@ -255,7 +277,7 @@ func TestRedisPeerSubscriptionPreservesSequenceAndCleansUp(t *testing.T) {
 	if time.Since(start) > 500*time.Millisecond {
 		t.Fatal("unsubscribe did not interrupt blocking XREAD")
 	}
-	for _, ch := range []<-chan protocol.SessionEventParams{chA, chB} {
+	for _, ch := range []<-chan clibridge.AgentEvent{chA, chB} {
 		if _, ok := <-ch; ok {
 			t.Fatal("subscription channel remained open")
 		}
@@ -286,21 +308,21 @@ func TestRedisReplayFailureDoesNotInventLocalSequence(t *testing.T) {
 
 func TestRouteLeasePreventsStaleDeleteAndRefresh(t *testing.T) {
 	f := newStreamRedis(t)
-	for _, dir := range []cluster.RunnerDirectory{cluster.NewMemoryRunnerDirectory(), NewBackend(f.listener.Addr().String(), "")} {
+	for _, dir := range []clibridge.AgentDirectory{clibridge.NewMemoryAgentDirectory(), NewBackend(f.listener.Addr().String(), "")} {
 		ctx := context.Background()
-		old := cluster.RunnerRoute{RunnerID: "r", PodID: "pod1", LeaseID: "old", PodPeerURL: "old"}
+		old := clibridge.AgentRoute{RunnerID: "r", PodID: "pod1", LeaseID: "old", PodPeerURL: "old"}
 		if err := dir.PutRoute(ctx, old, time.Minute); err != nil {
 			t.Fatal(err)
 		}
 		for _, newPod := range []string{"pod1", "pod2"} {
-			newRoute := cluster.RunnerRoute{RunnerID: "r", PodID: newPod, LeaseID: "new", PodPeerURL: "new"}
+			newRoute := clibridge.AgentRoute{RunnerID: "r", PodID: newPod, LeaseID: "new", PodPeerURL: "new"}
 			if err := dir.PutRoute(ctx, newRoute, time.Minute); err != nil {
 				t.Fatal(err)
 			}
 			if err := dir.DeleteRoute(ctx, "r", old.PodID, old.LeaseID); err != nil {
 				t.Fatal(err)
 			}
-			if err := dir.RefreshRoute(ctx, old, time.Minute); err != nil {
+			if _, err := dir.RefreshRoute(ctx, old, time.Minute); err != nil {
 				t.Fatal(err)
 			}
 			actual, ok, err := dir.GetRoute(ctx, "r")
@@ -323,13 +345,14 @@ func TestRedisKeyPrefixIsolatesIndependentProducts(t *testing.T) {
 	vcoder := NewBackendWithOptions(Options{Addr: f.listener.Addr().String(), KeyPrefix: "vcoder_cloud:"})
 	ctx := context.Background()
 
-	if err := vbot.PutRoute(ctx, cluster.RunnerRoute{RunnerID: "shared_id", PodID: "vbot_pod", LeaseID: "l1"}, time.Minute); err != nil {
+	if err := vbot.PutRoute(ctx, clibridge.AgentRoute{RunnerID: "shared_id", PodID: "vbot_pod", LeaseID: "l1"}, time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok, err := vcoder.GetRoute(ctx, "shared_id"); err != nil || ok {
 		t.Fatalf("expected vcoder_cloud namespace not to see vbot route, ok=%v err=%v", ok, err)
 	}
-	if _, err := vbot.Publish(ctx, "sess_1", "t1", "text_delta", map[string]string{"src": "vbot"}); err != nil {
+	p, _ := json.Marshal(map[string]string{"src": "vbot"})
+	if err := vbot.Publish(ctx, clibridge.AgentEvent{SessionID: "sess_1", Kind: "text_delta", Payload: p}); err != nil {
 		t.Fatal(err)
 	}
 	if seq, err := vcoder.LatestSequence(ctx, "sess_1"); err != nil || seq != 0 {

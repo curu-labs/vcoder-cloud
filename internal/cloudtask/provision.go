@@ -9,9 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/protocol"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vcoder-cloud/internal/auth"
+	"github.com/curu-labs/vcoder-cloud/internal/clibridge"
 	"github.com/curu-labs/vcoder-cloud/internal/coder"
 	"github.com/curu-labs/vcoder-cloud/internal/ecosystem"
 	"github.com/curu-labs/vcoder-cloud/internal/gitforge"
@@ -37,19 +36,19 @@ func sanitizeRepoPath(raw string) (string, string, error) {
 }
 
 type provisionParams struct {
-	caller       tenant.Principal
-	task         Task
-	shortID      string
-	coderBase    string
-	coderToken   string
-	repoRel      string
-	baseBranch   string
-	wtSlug       string
-	prompt       string
-	webhookSecEn string
+	caller          auth.Principal
+	task            Task
+	coderBase       string
+	coderToken      string
+	repoRel         string
+	baseBranch      string
+	wtSlug          string
+	prompt          string
+	enableProposePR bool
+	webhookSecEn    string
 }
 
-func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, caller tenant.Principal) {
+func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, caller auth.Principal) {
 	var req CreateTaskRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -101,7 +100,9 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		owner = caller.UserID
 	}
 
-	shortID := strings.ReplaceAll(uuid.NewString()[:8], "-", "")
+	// Headless `vcoder --session-id` requires a valid UUID.
+	sessionID := uuid.NewString()
+	shortID := strings.ReplaceAll(sessionID[:8], "-", "")
 	taskID := "vct_" + shortID
 	wtSlug := fmt.Sprintf("%s-%s", repoSlug, shortID)
 	branchName, err := gitforge.NormalizeSWEBranch(wtSlug, taskID)
@@ -119,6 +120,11 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		}
 	}
 
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimSpace(s.PlatformLLM.DefaultModel)
+	}
+
 	runnerID := ""
 	if wsName != "" {
 		runnerID = coder.CoderRunnerID(owner, wsName)
@@ -126,19 +132,22 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 	wtFolderHint := fmt.Sprintf(".vcoder/worktrees/%s", wtSlug)
 	webIDE, vscodeURI := coder.BuildIDELinks(coderBase, owner, wsName, wtFolderHint)
 
-	// Encrypt secrets before creating session/task so misconfigured Vault fails
-	// cleanly with 500 without leaving half-created rows behind.
+	// Encrypt all task-scoped credentials (BYOK LLM, Forge token, and Coder wake
+	// token for Gate #2 hibernation recovery) in Vault; cleared on terminal state.
 	var encSecrets, encWebhookSec string
-	if strings.TrimSpace(req.LLMAPIKey) != "" || strings.TrimSpace(req.ForgeToken) != "" {
+	hasForge := strings.TrimSpace(req.ForgeToken) != ""
+	if strings.TrimSpace(req.LLMAPIKey) != "" || hasForge || coderToken != "" {
 		secPayload := persistedTaskSecrets{
 			LLMProvider: strings.TrimSpace(req.LLMProvider),
 			LLMBaseURL:  strings.TrimSpace(req.LLMBaseURL),
 			LLMAPIKey:   strings.TrimSpace(req.LLMAPIKey),
-			DefaultMdl:  strings.TrimSpace(req.Model),
+			DefaultMdl:  model,
 			ForgeKind:   strings.TrimSpace(req.ForgeKind),
 			ForgeURL:    strings.TrimSpace(req.ForgeURL),
 			ForgeToken:  strings.TrimSpace(req.ForgeToken),
 			ForgeRepo:   strings.TrimSpace(req.ForgeRepo),
+			CoderURL:    coderBase,
+			CoderToken:  coderToken,
 		}
 		rawSec, _ := json.Marshal(secPayload)
 		encSecrets, err = s.vault().Encrypt(string(rawSec))
@@ -155,18 +164,6 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		}
 	}
 
-	sess, err := s.Store.CreateSession(r.Context(), session.SessionMeta{
-		OrgID:          caller.OrgID,
-		UserID:         caller.UserID,
-		RunnerID:       runnerID,
-		Model:          strings.TrimSpace(req.Model),
-		PermissionMode: protocol.PermissionModeDefault,
-	})
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "create session: "+err.Error())
-		return
-	}
-
 	initialStatus := TaskPreparingWorktree
 	if coderToken != "" {
 		initialStatus = TaskWakingWorkspace
@@ -176,7 +173,7 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		TaskID:          taskID,
 		OrgID:           caller.OrgID,
 		UserID:          caller.UserID,
-		SessionID:       sess.SessionID,
+		SessionID:       sessionID,
 		WorkspaceOwner:  owner,
 		WorkspaceName:   wsName,
 		RunnerID:        runnerID,
@@ -187,6 +184,7 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 		BranchName:      branchName,
 		Title:           title,
 		Prompt:          req.Prompt,
+		Model:           model,
 		Status:          initialStatus,
 		Version:         1,
 		CoderWebIDEURL:  webIDE,
@@ -205,16 +203,16 @@ func (s *Service) handleCreateTask(w http.ResponseWriter, r *http.Request, calle
 	}
 
 	s.launchProvision(provisionParams{
-		caller:       caller,
-		task:         task,
-		shortID:      shortID,
-		coderBase:    coderBase,
-		coderToken:   coderToken,
-		repoRel:      repoRel,
-		baseBranch:   baseBranch,
-		wtSlug:       wtSlug,
-		prompt:       req.Prompt,
-		webhookSecEn: encWebhookSec,
+		caller:          caller,
+		task:            task,
+		coderBase:       coderBase,
+		coderToken:      coderToken,
+		repoRel:         repoRel,
+		baseBranch:      baseBranch,
+		wtSlug:          wtSlug,
+		prompt:          req.Prompt,
+		enableProposePR: hasForge,
+		webhookSecEn:    encWebhookSec,
 	})
 
 	writeJSON(w, http.StatusAccepted, TaskDetailResponse{Task: task})
@@ -242,7 +240,6 @@ func (s *Service) runProvision(ctx context.Context, p provisionParams) {
 
 	fail := func(msg string) {
 		if ctx.Err() != nil {
-			// Check whether the task was explicitly cancelled rather than timing out.
 			if cur, err := s.Tasks.Get(context.Background(), p.caller, task.TaskID); err == nil && cur.Status == TaskCancelled {
 				return
 			}
@@ -272,7 +269,6 @@ func (s *Service) runProvision(ctx context.Context, p provisionParams) {
 		task.RunnerID = coder.CoderRunnerID(ws.OwnerName, ws.Name)
 		task.CoderWebIDEURL, task.VSCodeRemoteURI = coder.BuildIDELinks(p.coderBase, ws.OwnerName, ws.Name, task.WorktreePath)
 		task.Status = TaskPreparingWorktree
-		_ = s.Store.UpdateRunnerID(ctx, task.SessionID, task.RunnerID)
 
 		updated, ok, cerr := s.Tasks.CompareAndSave(ctx, task.Version, task)
 		if cerr != nil || !ok {
@@ -285,83 +281,48 @@ func (s *Service) runProvision(ctx context.Context, p provisionParams) {
 		fail("workspace provisioning cancelled or timed out")
 		return
 	}
+	if s.Hub == nil {
+		fail("cli bridge hub is not initialized")
+		return
+	}
 
-	// 2. Wait for the workspace runner to connect.
+	// 2. Wait for the Coder workspace `vcoder-agentd` daemon to connect.
 	readyTimeout := s.RunnerReadyTimeout
 	if readyTimeout <= 0 {
 		readyTimeout = 30 * time.Second
 	}
 	waitCtx, waitCancel := context.WithTimeout(ctx, readyTimeout)
-	runnerCtx := tenant.WithPrincipal(waitCtx, p.caller)
-	waitErr := s.Runners.WaitForRunner(runnerCtx, task.RunnerID)
+	agentCtx := auth.WithPrincipal(waitCtx, p.caller)
+	waitErr := s.Hub.WaitForAgent(agentCtx, task.RunnerID)
 	waitCancel()
 	if waitErr != nil {
-		fail(fmt.Sprintf("coder workspace runner %q is not connected (ensure vcoder-runner is paired in ~/.vcoder/cloud-runner.env): %v", task.RunnerID, waitErr))
+		fail(fmt.Sprintf("coder workspace agent %q is not connected (ensure vcoder-agentd is paired in ~/.vcoder/cloud-runner.env): %v", task.RunnerID, waitErr))
 		return
 	}
 
-	// 3. Fetch latest base branch from origin and resolve base_ref (`origin/<base>` when present, else `HEAD`).
-	baseRef := "HEAD"
-	execCtx := tenant.WithPrincipal(ctx, p.caller)
-	if p.repoRel != "" {
-		fetchArgs, _ := json.Marshal(map[string]any{
-			"command": fmt.Sprintf("git -C %q fetch --quiet origin %q || true", p.repoRel, p.baseBranch),
-		})
-		_, _ = s.Runners.ExecuteTool(execCtx, task.RunnerID, protocol.ToolExecuteParams{
-			ExecutionID: "fetch_" + p.shortID,
-			SessionID:   task.SessionID,
-			ToolName:    "bash.exec",
-			Arguments:   fetchArgs,
-			TimeoutMs:   20_000,
-		}, nil)
-
-		verifyArgs, _ := json.Marshal(map[string]any{
-			"command": fmt.Sprintf("git -C %q rev-parse --verify --quiet %q", p.repoRel, "refs/remotes/origin/"+p.baseBranch),
-		})
-		if vRes, verr := s.Runners.ExecuteTool(execCtx, task.RunnerID, protocol.ToolExecuteParams{
-			ExecutionID: "verify_ref_" + p.shortID,
-			SessionID:   task.SessionID,
-			ToolName:    "bash.exec",
-			Arguments:   verifyArgs,
-			TimeoutMs:   5_000,
-		}, nil); verr == nil && vRes.Status == protocol.ToolStatusOk && strings.TrimSpace(vRes.Output) != "" {
-			baseRef = "origin/" + p.baseBranch
-		}
-	}
-
-	// 4. Enter locked isolated Git worktree so the developer's primary working tree is never modified.
-	wtArgs, _ := json.Marshal(map[string]any{
-		"name":      p.wtSlug,
-		"repo_path": p.repoRel,
-		"base_ref":  baseRef,
-		"lock":      true,
-	})
-	wtRes, err := s.Runners.ExecuteTool(execCtx, task.RunnerID, protocol.ToolExecuteParams{
-		ExecutionID: "wt_" + p.shortID,
-		SessionID:   task.SessionID,
-		ToolName:    "worktree.enter",
-		Arguments:   wtArgs,
-		TimeoutMs:   15_000,
-	}, nil)
-	if err != nil || wtRes.Status != protocol.ToolStatusOk {
-		errMsg := wtRes.Output
-		if err != nil {
-			errMsg = err.Error()
-		}
-		fail("isolated git worktree setup failed: " + strings.TrimSpace(errMsg))
+	// 3. Prepare locked isolated Git worktree based on origin/<base> (read-only fetch on primary tree).
+	execCtx := auth.WithPrincipal(ctx, p.caller)
+	var wtRes clibridge.WorktreePrepareResult
+	if err := s.Hub.Call(execCtx, task.RunnerID, "worktree.prepare", clibridge.WorktreePrepareParams{
+		TaskID:       task.TaskID,
+		RepoPath:     p.repoRel,
+		BaseBranch:   p.baseBranch,
+		WorktreeSlug: p.wtSlug,
+		BranchName:   task.BranchName,
+	}, &wtRes); err != nil {
+		fail("isolated git worktree setup failed: " + err.Error())
 		return
 	}
 
-	if idx := strings.Index(wtRes.Output, "/"); idx >= 0 {
-		rest := wtRes.Output[idx:]
-		if sp := strings.Index(rest, " (branch "); sp > 0 {
-			absWT := strings.TrimSpace(rest[:sp])
-			task.WorktreePath = absWT
-			task.CoderWebIDEURL, task.VSCodeRemoteURI = coder.BuildIDELinks(p.coderBase, task.WorkspaceOwner, task.WorkspaceName, absWT)
-		}
+	if strings.TrimSpace(wtRes.WorktreePath) != "" {
+		task.WorktreePath = strings.TrimSpace(wtRes.WorktreePath)
+		task.CoderWebIDEURL, task.VSCodeRemoteURI = coder.BuildIDELinks(p.coderBase, task.WorkspaceOwner, task.WorkspaceName, task.WorktreePath)
+	}
+	if strings.TrimSpace(wtRes.BranchName) != "" {
+		task.BranchName = strings.TrimSpace(wtRes.BranchName)
 	}
 
-	// 5. Atomically transition to running via CAS; if the user cancelled during provisioning, stop cleanly.
+	// 4. Atomically transition to running via CAS; if caller cancelled during provisioning, abort cleanly.
 	task.Status = TaskRunning
 	updated, ok, cerr := s.Tasks.CompareAndSave(ctx, task.Version, task)
 	if cerr != nil || !ok {
@@ -369,17 +330,26 @@ func (s *Service) runProvision(ctx context.Context, p provisionParams) {
 	}
 	task = updated
 
-	if s.Engine == nil {
-		fail("swe loop engine is not initialized")
+	// 5. Mint a short-lived task-scoped `/v1/llm-proxy` token and launch headless `vcoder` CLI.
+	proxyTok, err := s.MintTaskProxyToken(task, defaultProxyTokenTTL, s.MaxLLMCallsPerTask)
+	if err != nil {
+		fail("mint task llm proxy token: " + err.Error())
 		return
 	}
-	submitCtx := tenant.WithPrincipal(ctx, p.caller)
-	if _, err := s.Engine.Submit(submitCtx, protocol.TurnSubmitParams{
-		SessionID: task.SessionID,
-		Prompt:    p.prompt,
-		Priority:  protocol.PriorityNext,
-	}); err != nil {
-		fail(err.Error())
+
+	var startRes clibridge.TaskStartResult
+	if err := s.Hub.Call(execCtx, task.RunnerID, "task.start", clibridge.TaskStartParams{
+		TaskID:          task.TaskID,
+		SessionID:       task.SessionID,
+		WorktreePath:    task.WorktreePath,
+		Prompt:          p.prompt,
+		Model:           task.Model,
+		LLMProxyURL:     s.llmProxyBaseURL(),
+		LLMProxyToken:   proxyTok,
+		EnableProposePR: p.enableProposePR,
+		Resume:          false,
+	}, &startRes); err != nil {
+		fail("launch headless vcoder cli failed: " + err.Error())
 		return
 	}
 }

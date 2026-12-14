@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/curu-labs/agent-core/tenant"
+	"github.com/curu-labs/vcoder-cloud/internal/auth"
 	"github.com/curu-labs/vcoder-cloud/internal/ecosystem"
 )
 
@@ -175,7 +175,7 @@ func (s *Service) handleLLMProxy(w http.ResponseWriter, r *http.Request, protoco
 		return
 	}
 
-	caller := tenant.Principal{OrgID: claims.OrgID, UserID: claims.UserID}
+	caller := auth.Principal{OrgID: claims.OrgID, UserID: claims.UserID}
 	task, encSecrets, _, err := s.Tasks.GetWithSecrets(r.Context(), caller, claims.TaskID)
 	if errors.Is(err, ErrTaskNotFound) {
 		writeJSONError(w, http.StatusUnauthorized, "task not found")

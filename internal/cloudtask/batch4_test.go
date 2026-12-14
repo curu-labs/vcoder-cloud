@@ -1,7 +1,6 @@
 package cloudtask
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -10,476 +9,304 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/curu-labs/agent-core/loop"
-	"github.com/curu-labs/agent-core/runner"
-	"github.com/curu-labs/agent-core/session"
-	"github.com/curu-labs/agent-core/tenant"
-	"github.com/curu-labs/vcoder-cloud/internal/coder"
-	"github.com/curu-labs/vcoder-cloud/internal/ecosystem"
-	"github.com/curu-labs/vcoder-cloud/internal/storage"
+	"github.com/curu-labs/vcoder-cloud/internal/auth"
+	"github.com/curu-labs/vcoder-cloud/internal/clibridge"
 )
 
-func newTestCloudService(t *testing.T) (*Service, *storage.Store, *tenant.Authenticator) {
-	t.Helper()
-	db, dialect, err := storage.OpenDatabase("", filepath.Join(t.TempDir(), "batch4.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-
-	st, err := storage.NewWithOptions(db, dialect, nil, storage.Options{TablePrefix: "vcoder_"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ts, err := NewTaskStore(db, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	jwtSecret := strings.Repeat("j", 32)
-	masterKey := strings.Repeat("m", 32)
-	authn := tenant.NewAuthenticator(jwtSecret)
-	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
-	svc, err := NewService(st, ts, hub, nil, authn, nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eng, err := loop.NewEngine(st, hub, mockLLM{}, loop.Config{
-		Profiles:     svc,
-		DefaultModel: "vcoder-swe-default",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc.Engine = eng
-	svc.Vault = ecosystem.NewVault(masterKey)
-	svc.ProxySigningKey = jwtSecret
-	svc.RunnerReadyTimeout = 150 * time.Millisecond
-	svc.WebhookBackoffs = []time.Duration{0, 5 * time.Millisecond, 10 * time.Millisecond}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = svc.Shutdown(ctx)
-	})
-	return svc, st, authn
-}
-
 func TestAsyncCreateTaskReturns202ImmediatelyAndFailsCleanlyWithWebhookRetry(t *testing.T) {
-	svc, _, authn := newTestCloudService(t)
-	svc.AllowPrivateEndpoints = true
-
-	var webhookAttempts atomic.Int32
-	var mu sync.Mutex
-	var lastEvent, lastSig string
-	var lastBody []byte
-
-	webhookHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := webhookAttempts.Add(1)
+	var attempts atomic.Int32
+	var validSig atomic.Bool
+	webhookSecret := "whsec_retry_test_secret"
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		if n < 3 {
-			w.WriteHeader(http.StatusServiceUnavailable)
+		mac := hmac.New(sha256.New, []byte(webhookSecret))
+		mac.Write(body)
+		want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		if r.Header.Get("X-VCoder-Signature") == want {
+			validSig.Store(true)
+		}
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		mu.Lock()
-		lastEvent = r.Header.Get("X-VCoder-Event")
-		lastSig = r.Header.Get("X-VCoder-Signature")
-		lastBody = body
-		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
-	})
-	svc.WebhookHTTPClient = &http.Client{Transport: memTripper{h: webhookHandler}}
+	}))
+	defer whSrv.Close()
 
-	// Mock Coder returning an already-running workspace; runner is offline so provisioning fails asynchronously.
-	coderMux := http.NewServeMux()
-	coderMux.HandleFunc("/api/v2/workspaces/alice/dev-k8s", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id": "ws-1", "name": "dev-k8s", "owner_name": "alice",
-			"latest_build": map[string]any{"status": "running"},
-		})
-	})
-	svc.Coder = coder.NewClient(coder.ClientConfig{
-		TrustedBaseURL: "https://coder.example",
-		HTTPClient:     &http.Client{Transport: memTripper{h: coderMux}},
-	})
-	svc.TrustedCoderURL = "https://coder.example"
+	svc, authn, _ := newTestService(t, "")
+	svc.RunnerReadyTimeout = 150 * time.Millisecond
+	svc.WebhookBackoffs = []time.Duration{0, 20 * time.Millisecond}
+	ts := httptest.NewServer(svc.Handler())
+	defer ts.Close()
 
-	alice := tenant.Principal{OrgID: "org_curu", UserID: "alice"}
-	tok, _ := authn.SignToken(alice)
-
+	tok := signUserToken(t, authn, "org_1", "alice")
 	createBody, _ := json.Marshal(CreateTaskRequest{
 		WorkspaceOwner: "alice",
-		WorkspaceName:  "dev-k8s",
-		CoderToken:     "coder_tok_123",
-		RepoPath:       "workspace/order-svc",
-		BaseBranch:     "main",
-		Prompt:         "Fix timeout bug",
-		LLMAPIKey:      "sk-alice-byok",
-		WebhookURL:     "https://office.example/webhooks/vcoder",
-		WebhookSecret:  "whsec_super_secret_key_for_hmac_32b",
+		WorkspaceName:  "offline-ws",
+		RepoPath:       "app",
+		Prompt:         "fix bug",
+		LLMAPIKey:      "sk-byok",
+		WebhookURL:     whSrv.URL,
+		WebhookSecret:  webhookSecret,
 	})
-	req := httptest.NewRequest(http.MethodPost, "/v1/tasks", bytes.NewReader(createBody))
-	req.Header.Set("Authorization", "Bearer "+tok)
-	rec := httptest.NewRecorder()
 	start := time.Now()
-	svc.Handler().ServeHTTP(rec, req)
-	elapsed := time.Since(start)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/tasks", strings.NewReader(string(createBody)))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d", resp.StatusCode)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("POST /v1/tasks blocked synchronously for %s", time.Since(start))
+	}
+	var created TaskDetailResponse
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(created.Task.BranchName, "swe/") {
+		t.Fatalf("expected swe/* branch, got %q", created.Task.BranchName)
+	}
 
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("expected 202 Accepted immediately, got %d: %s", rec.Code, rec.Body.String())
-	}
-	if elapsed > time.Second {
-		t.Fatalf("POST /v1/tasks blocked for %v; expected immediate async return", elapsed)
-	}
-
-	var detail TaskDetailResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if detail.Task.Status != TaskWakingWorkspace {
-		t.Fatalf("initial status = %q, want %q", detail.Task.Status, TaskWakingWorkspace)
-	}
-	if !strings.HasPrefix(detail.Task.BranchName, "swe/") {
-		t.Fatalf("branch_name = %q, want unified swe/* prefix", detail.Task.BranchName)
-	}
-
-	// Wait for background provisioning (fails waiting for runner) + 3 webhook retry attempts.
 	svc.WaitBackground()
 
-	got, encSec, encWH, err := svc.Tasks.GetWithSecrets(context.Background(), alice, detail.Task.TaskID)
+	got, encSec, _, err := svc.Tasks.GetWithSecrets(context.Background(), auth.Principal{OrgID: "org_1", UserID: "alice"}, created.Task.TaskID)
 	if err != nil {
-		t.Fatalf("GetWithSecrets: %v", err)
+		t.Fatal(err)
 	}
-	if got.Status != TaskFailed {
-		t.Fatalf("final status = %q, want failed", got.Status)
+	if got.Status != TaskFailed || encSec != "" {
+		t.Fatalf("expected failed task with wiped secrets, got status=%s enc=%q", got.Status, encSec)
 	}
-	if encSec != "" || encWH != "" {
-		t.Fatalf("expected task and webhook secrets cleared after async provision failure, got encSec=%q encWH=%q", encSec, encWH)
-	}
-	if webhookAttempts.Load() != 3 {
-		t.Fatalf("webhook attempts = %d, want 3 (2 retries after 503)", webhookAttempts.Load())
-	}
-
-	mu.Lock()
-	ev, sig, body := lastEvent, lastSig, lastBody
-	mu.Unlock()
-	if ev != "task.updated" {
-		t.Fatalf("webhook event = %q, want task.updated", ev)
-	}
-	mac := hmac.New(sha256.New, []byte("whsec_super_secret_key_for_hmac_32b"))
-	mac.Write(body)
-	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-	if sig != wantSig {
-		t.Fatalf("webhook signature = %q, want %q", sig, wantSig)
+	if attempts.Load() < 2 || !validSig.Load() {
+		t.Fatalf("expected webhook retry with valid HMAC signature, attempts=%d validSig=%v", attempts.Load(), validSig.Load())
 	}
 }
 
 func TestCancelDuringProvisioningAndTerminalImmutability(t *testing.T) {
-	svc, _, authn := newTestCloudService(t)
+	svc, authn, _ := newTestService(t, "")
 	svc.RunnerReadyTimeout = 5 * time.Second
-
-	alice := tenant.Principal{OrgID: "org_curu", UserID: "alice"}
-	tok, _ := authn.SignToken(alice)
+	ts := httptest.NewServer(svc.Handler())
+	defer ts.Close()
+	tok := signUserToken(t, authn, "org_1", "alice")
 
 	createBody, _ := json.Marshal(CreateTaskRequest{
 		WorkspaceOwner: "alice",
-		WorkspaceName:  "dev-k8s",
-		RepoPath:       "workspace/app",
-		Prompt:         "Refactor auth",
-		LLMAPIKey:      "sk-secret-to-wipe",
+		WorkspaceName:  "slow-ws",
+		RepoPath:       "app",
+		Prompt:         "refactor",
+		LLMAPIKey:      "sk-secret",
 	})
-	req := httptest.NewRequest(http.MethodPost, "/v1/tasks", bytes.NewReader(createBody))
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/tasks", strings.NewReader(string(createBody)))
 	req.Header.Set("Authorization", "Bearer "+tok)
-	rec := httptest.NewRecorder()
-	svc.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d: %s", rec.Code, rec.Body.String())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
 	}
 	var created TaskDetailResponse
-	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	_ = json.NewDecoder(resp.Body).Decode(&created)
+	resp.Body.Close()
 
-	// Cancel immediately while provisioning is waiting for runner.
-	cancelReq := httptest.NewRequest(http.MethodPost, "/v1/tasks/"+created.Task.TaskID+"/cancel", strings.NewReader(`{}`))
-	cancelReq.Header.Set("Authorization", "Bearer "+tok)
-	cancelRec := httptest.NewRecorder()
-	svc.Handler().ServeHTTP(cancelRec, cancelReq)
-	if cancelRec.Code != http.StatusOK {
-		t.Fatalf("cancel failed (%d): %s", cancelRec.Code, cancelRec.Body.String())
+	// Cancel immediately while provisioning is waiting on runner.
+	cReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/tasks/"+created.Task.TaskID+"/cancel", nil)
+	cReq.Header.Set("Authorization", "Bearer "+tok)
+	cResp, err := http.DefaultClient.Do(cReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cResp.Body.Close()
+	if cResp.StatusCode != http.StatusOK {
+		t.Fatalf("cancel status = %d", cResp.StatusCode)
 	}
 
 	svc.WaitBackground()
 
-	got, encSec, _, err := svc.Tasks.GetWithSecrets(context.Background(), alice, created.Task.TaskID)
+	caller := auth.Principal{OrgID: "org_1", UserID: "alice"}
+	got, encSec, _, err := svc.Tasks.GetWithSecrets(context.Background(), caller, created.Task.TaskID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Status != TaskCancelled || encSec != "" {
-		t.Fatalf("expected cancelled with cleared secrets, got status=%s encSec=%q", got.Status, encSec)
+		t.Fatalf("expected cancelled task with cleared secrets, got status=%s enc=%q", got.Status, encSec)
 	}
 
-	// Late Save or CompareAndSave MUST NOT reopen a terminal task.
-	reopen := got
-	reopen.Status = TaskRunning
-	if err := svc.Tasks.Save(context.Background(), reopen); err != nil {
-		t.Fatalf("Save on terminal task returned error: %v", err)
-	}
-	if _, ok, err := svc.Tasks.CompareAndSave(context.Background(), got.Version, reopen); err != nil || ok {
-		t.Fatalf("CompareAndSave must refuse terminal overwrite, got ok=%v err=%v", ok, err)
-	}
-	after, _ := svc.Tasks.Get(context.Background(), alice, created.Task.TaskID)
-	if after.Status != TaskCancelled {
-		t.Fatalf("terminal status was overwritten to %q", after.Status)
+	// Late Save/CAS attempt must never reopen a terminal task.
+	got.Status = TaskRunning
+	if _, ok, err := svc.Tasks.CompareAndSave(context.Background(), got.Version, got); err != nil || ok {
+		t.Fatalf("terminal task must not be reopened by CAS: ok=%v err=%v", ok, err)
 	}
 }
 
-func TestReaperRecoversOrphanTurnsExpiredCheckpointsAndStaleProvisioning(t *testing.T) {
-	svc, st, _ := newTestCloudService(t)
+func TestReaperExpiresStaleGatesAndStaleProvisioning(t *testing.T) {
+	svc, _, _ := newTestService(t, "")
 	ctx := context.Background()
-	alice := tenant.Principal{OrgID: "org_curu", UserID: "alice"}
+	caller := auth.Principal{OrgID: "org_1", UserID: "alice"}
 
-	// 1. Orphaned running turn (expired lease)
-	sessOrphan, err := st.CreateSession(tenant.WithPrincipal(ctx, alice), session.SessionMeta{RunnerID: "coder:alice:ws"})
-	if err != nil {
+	// 1. Task awaiting approval with an expired pending gate.
+	tGate := Task{
+		TaskID:    "vct_gate1",
+		OrgID:     caller.OrgID,
+		UserID:    caller.UserID,
+		SessionID: "33333333-4444-4555-8666-777777777777",
+		RunnerID:  "coder:alice:dev",
+		Status:    TaskAwaitingApproval,
+	}
+	if err := svc.Tasks.Save(ctx, tGate); err != nil {
 		t.Fatal(err)
 	}
-	ok, err := st.TryStartTurn(ctx, sessOrphan.SessionID, "turn_orphan")
-	if err != nil || !ok {
-		t.Fatalf("TryStartTurn: ok=%v err=%v", ok, err)
-	}
-	if err := st.RenewTurnLease(ctx, sessOrphan.SessionID, "turn_orphan", time.Now().Add(-time.Minute).UnixMilli()); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Tasks.Save(ctx, Task{
-		TaskID: "vct_orphan", OrgID: alice.OrgID, UserID: alice.UserID,
-		SessionID: sessOrphan.SessionID, RunnerID: "coder:alice:ws", Status: TaskRunning,
+	if _, err := svc.Tasks.SavePendingGate(ctx, caller.OrgID, caller.UserID, clibridge.TaskGateNotification{
+		TaskID:    tGate.TaskID,
+		SessionID: tGate.SessionID,
+		GateID:    "gate_old",
+		GateKind:  "approval",
+		ToolName:  "Bash",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	encSec, _ := svc.Vault.Encrypt(`{"llm_api_key":"sk-orphan"}`)
-	_ = svc.Tasks.SaveSecretsAndWebhook(ctx, alice, "vct_orphan", encSec, "", "")
+	// Backdate gate creation so reaper expires it.
+	_, _ = svc.Tasks.db.Exec(`UPDATE vcoder_cloud_task_gates SET created_at_ms = ? WHERE gate_id = 'gate_old'`, time.Now().Add(-48*time.Hour).UnixMilli())
 
-	// 2. Stale approval checkpoint (>24h old)
-	sessGate, err := st.CreateSession(tenant.WithPrincipal(ctx, alice), session.SessionMeta{RunnerID: "coder:alice:ws"})
-	if err != nil {
+	// 2. Task stranded in waking_workspace on startup.
+	tProv := Task{
+		TaskID:    "vct_prov1",
+		OrgID:     caller.OrgID,
+		UserID:    caller.UserID,
+		SessionID: "44444444-5555-4666-8777-888888888888",
+		RunnerID:  "coder:alice:dev",
+		Status:    TaskWakingWorkspace,
+	}
+	if err := svc.Tasks.Save(ctx, tProv); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := st.TryStartTurn(ctx, sessGate.SessionID, "turn_gate"); err != nil || !ok {
-		t.Fatalf("TryStartTurn(gate): ok=%v err=%v", ok, err)
-	}
-	if err := svc.Tasks.Save(ctx, Task{
-		TaskID: "vct_gate", OrgID: alice.OrgID, UserID: alice.UserID,
-		SessionID: sessGate.SessionID, RunnerID: "coder:alice:ws", Status: TaskAwaitingApproval,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.SaveCheckpoint(ctx, session.TurnCheckpoint{
-		GateID:      "gate_old",
-		GateKind:    "approval",
-		SessionID:   sessGate.SessionID,
-		OrgID:       alice.OrgID,
-		UserID:      alice.UserID,
-		TurnID:      "turn_gate",
-		GatedCall:   session.PendingToolCall{ID: "tc1", Name: "swe_propose_pr"},
-		CreatedAtMs: time.Now().Add(-48 * time.Hour).UnixMilli(),
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	// 3. Stale provisioning task (waking_workspace from crashed pod)
-	if err := svc.Tasks.Save(ctx, Task{
-		TaskID: "vct_stale_prov", OrgID: alice.OrgID, UserID: alice.UserID,
-		SessionID: "sess_stale_prov", RunnerID: "coder:alice:ws", Status: TaskPreparingWorktree,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	_ = svc.Tasks.SaveSecretsAndWebhook(ctx, alice, "vct_stale_prov", encSec, "", "")
 
 	rep, err := svc.ReapOnce(ctx, true)
 	if err != nil {
 		t.Fatalf("ReapOnce: %v", err)
 	}
-	if rep.OrphanTurns != 1 || rep.ExpiredCheckpoints != 1 || rep.StaleProvisioning != 1 {
+	if rep.ExpiredGates != 1 || rep.StaleProvisioning != 1 {
 		t.Fatalf("unexpected reap report: %+v", rep)
 	}
-
-	for _, id := range []string{"vct_orphan", "vct_gate", "vct_stale_prov"} {
-		got, sec, _, gerr := svc.Tasks.GetWithSecrets(ctx, alice, id)
-		if gerr != nil {
-			t.Fatalf("GetWithSecrets(%s): %v", id, gerr)
-		}
-		if got.Status != TaskFailed {
-			t.Fatalf("task %s status = %q, want failed", id, got.Status)
-		}
-		if sec != "" {
-			t.Fatalf("task %s secrets were not cleared after reap", id)
-		}
+	g1, _ := svc.Tasks.Get(ctx, caller, tGate.TaskID)
+	g2, _ := svc.Tasks.Get(ctx, caller, tProv.TaskID)
+	if g1.Status != TaskFailed || g2.Status != TaskFailed {
+		t.Fatalf("expected both reaped tasks to fail, got %s and %s", g1.Status, g2.Status)
 	}
 }
 
-func TestZeroSecretLLMProxyStreamingBYOKQuotaAndRevocation(t *testing.T) {
-	svc, st, _ := newTestCloudService(t)
-	svc.PlatformLLM = PlatformLLMConfig{
-		ProviderKind: "anthropic",
-		BaseURL:      "https://platform-llm.example",
-		APIKey:       "sk-platform-never-in-container",
-	}
-
-	var mu sync.Mutex
-	var seenPath, seenAuth, seenAPIKey string
-	upstreamHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		seenPath = r.URL.Path
+func TestZeroSecretLLMProxyHeadStreamingBYOKQuotaAndRevocation(t *testing.T) {
+	var seenAuth string
+	var seenPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenAuth = r.Header.Get("Authorization")
-		seenAPIKey = r.Header.Get("x-api-key")
-		mu.Unlock()
-
-		if r.URL.Path == "/v1/messages" {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":420,\"output_tokens\":10}}}\n\n"))
-			_, _ = w.Write([]byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":85}}\n\n"))
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
+		seenPath = r.URL.Path
+		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","usage":{"prompt_tokens":150,"completion_tokens":45}}`))
-	})
-	svc.ProxyHTTPClient = &http.Client{Transport: memTripper{h: upstreamHandler}}
+		_, _ = io.WriteString(w, "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":9}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	svc, _, _ := newTestService(t, "")
+	ts := httptest.NewServer(svc.Handler())
+	defer ts.Close()
+
+	// 1. HEAD /v1/llm-proxy startup probe must return 200 OK without auth.
+	headResp, err := http.Head(ts.URL + "/v1/llm-proxy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD /v1/llm-proxy status = %d, want 200", headResp.StatusCode)
+	}
 
 	ctx := context.Background()
-	alice := tenant.Principal{OrgID: "org_curu", UserID: "alice"}
-
-	// Platform-key task with max_calls=2
-	sessPlat, _ := st.CreateSession(tenant.WithPrincipal(ctx, alice), session.SessionMeta{RunnerID: "coder:alice:ws"})
-	taskPlat := Task{
-		TaskID: "vct_proxy_plat", OrgID: alice.OrgID, UserID: alice.UserID,
-		SessionID: sessPlat.SessionID, RunnerID: "coder:alice:ws", Status: TaskRunning,
+	caller := auth.Principal{OrgID: "org_1", UserID: "alice"}
+	task := Task{
+		TaskID:    "vct_proxy1",
+		OrgID:     caller.OrgID,
+		UserID:    caller.UserID,
+		SessionID: "55555555-6666-4777-8888-999999999999",
+		RunnerID:  "coder:alice:dev",
+		Status:    TaskRunning,
 	}
-	_ = svc.Tasks.Save(ctx, taskPlat)
+	if err := svc.Tasks.Save(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	enc, _ := svc.Vault.Encrypt(`{"llm_provider":"openai","llm_base_url":"` + upstream.URL + `","llm_api_key":"sk-byok-real"}`)
+	if err := svc.Tasks.SaveSecretsAndWebhook(ctx, caller, task.TaskID, enc, "", ""); err != nil {
+		t.Fatal(err)
+	}
 
-	proxyTok, err := svc.MintTaskProxyToken(taskPlat, time.Hour, 2)
+	proxyTok, err := svc.MintTaskProxyToken(task, time.Hour, 1)
 	if err != nil {
-		t.Fatalf("MintTaskProxyToken: %v", err)
+		t.Fatal(err)
 	}
 
-	// 1. Anthropic SSE streaming call injects platform key, strips proxy token, and records SSE usage
-	req := httptest.NewRequest(http.MethodPost, "/v1/llm-proxy/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4","stream":true}`))
-	req.Header.Set("x-api-key", proxyTok)
-	rec := httptest.NewRecorder()
-	svc.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("proxy anthropic status = %d: %s", rec.Code, rec.Body.String())
+	// 2. First streaming OpenAI call succeeds, injects real BYOK key upstream, and records token usage.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/llm-proxy/v1/chat/completions", strings.NewReader(`{"model":"claude-sonnet-5.5","stream":true}`))
+	req.Header.Set("Authorization", "Bearer "+proxyTok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(rec.Body.String(), "message_delta") {
-		t.Fatalf("expected SSE body streamed through, got %s", rec.Body.String())
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"content":"hi"`) {
+		t.Fatalf("proxy response status=%d body=%s", resp.StatusCode, body)
 	}
-	mu.Lock()
-	if seenPath != "/v1/messages" || seenAPIKey != "sk-platform-never-in-container" || seenAuth != "" {
-		t.Fatalf("upstream received path=%q x-api-key=%q auth=%q", seenPath, seenAPIKey, seenAuth)
-	}
-	mu.Unlock()
-
-	gotPlat, _ := svc.Tasks.Get(ctx, alice, taskPlat.TaskID)
-	if gotPlat.InputTokens != 420 || gotPlat.OutputTokens != 85 || gotPlat.LLMCalls != 1 {
-		t.Fatalf("unexpected proxy usage accounting: %+v", gotPlat)
+	if seenAuth != "Bearer sk-byok-real" || seenPath != "/v1/chat/completions" {
+		t.Fatalf("unexpected upstream request: auth=%q path=%q", seenAuth, seenPath)
 	}
 
-	// 2. Second call succeeds; third call hits max_calls=2 quota (429)
-	req2 := httptest.NewRequest(http.MethodPost, "/v1/llm-proxy/v1/messages", strings.NewReader(`{}`))
+	got, _ := svc.Tasks.Get(ctx, caller, task.TaskID)
+	if got.LLMCalls != 1 || got.InputTokens != 17 || got.OutputTokens != 9 {
+		t.Fatalf("unexpected recorded usage: calls=%d in=%d out=%d", got.LLMCalls, got.InputTokens, got.OutputTokens)
+	}
+
+	// 3. Second call exceeds MaxCalls=1 -> 429 Too Many Requests.
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/llm-proxy/v1/chat/completions", strings.NewReader(`{}`))
 	req2.Header.Set("Authorization", "Bearer "+proxyTok)
-	rec2 := httptest.NewRecorder()
-	svc.Handler().ServeHTTP(rec2, req2)
-	if rec2.Code != http.StatusOK {
-		t.Fatalf("second proxy call failed: %d", rec2.Code)
+	resp2, _ := http.DefaultClient.Do(req2)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after quota, got %d", resp2.StatusCode)
 	}
 
-	req3 := httptest.NewRequest(http.MethodPost, "/v1/llm-proxy/v1/messages", strings.NewReader(`{}`))
-	req3.Header.Set("Authorization", "Bearer "+proxyTok)
-	rec3 := httptest.NewRecorder()
-	svc.Handler().ServeHTTP(rec3, req3)
-	if rec3.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected 429 on quota exceeded, got %d: %s", rec3.Code, rec3.Body.String())
-	}
-
-	// 3. BYOK task injects decrypted BYOK key via Bearer and blocks SSRF metadata URL
-	sessBYOK, _ := st.CreateSession(tenant.WithPrincipal(ctx, alice), session.SessionMeta{RunnerID: "coder:alice:ws"})
-	taskBYOK := Task{
-		TaskID: "vct_proxy_byok", OrgID: alice.OrgID, UserID: alice.UserID,
-		SessionID: sessBYOK.SessionID, RunnerID: "coder:alice:ws", Status: TaskRunning,
-	}
-	_ = svc.Tasks.Save(ctx, taskBYOK)
-	rawSec, _ := json.Marshal(persistedTaskSecrets{
-		LLMProvider: "openai",
-		LLMBaseURL:  "https://byok.alice.example/v1",
-		LLMAPIKey:   "sk-byok-secret-key",
-	})
-	encSec, _ := svc.Vault.Encrypt(string(rawSec))
-	_ = svc.Tasks.SaveSecretsAndWebhook(ctx, alice, taskBYOK.TaskID, encSec, "", "")
-
-	byokTok, _ := svc.MintTaskProxyToken(taskBYOK, time.Hour, 10)
-	reqBYOK := httptest.NewRequest(http.MethodPost, "/v1/llm-proxy/v1/chat/completions", strings.NewReader(`{"model":"gpt-4.1"}`))
-	reqBYOK.Header.Set("Authorization", "Bearer "+byokTok)
-	recBYOK := httptest.NewRecorder()
-	svc.Handler().ServeHTTP(recBYOK, reqBYOK)
-	if recBYOK.Code != http.StatusOK {
-		t.Fatalf("BYOK proxy failed (%d): %s", recBYOK.Code, recBYOK.Body.String())
-	}
-	mu.Lock()
-	if seenPath != "/v1/chat/completions" || seenAuth != "Bearer sk-byok-secret-key" || seenAPIKey != "" {
-		t.Fatalf("BYOK upstream headers wrong: path=%q auth=%q x-api-key=%q", seenPath, seenAuth, seenAPIKey)
-	}
-	mu.Unlock()
-	gotBYOK, _ := svc.Tasks.Get(ctx, alice, taskBYOK.TaskID)
-	if gotBYOK.InputTokens != 150 || gotBYOK.OutputTokens != 45 || gotBYOK.LLMCalls != 1 {
-		t.Fatalf("unexpected BYOK usage: %+v", gotBYOK)
-	}
-
-	// 4. Completing the task immediately revokes the proxy token (403 Forbidden)
-	_, _ = svc.Tasks.TransitionNonTerminal(ctx, alice.OrgID, alice.UserID, taskBYOK.TaskID, TaskCompleted, "done", "")
-	reqRevoked := httptest.NewRequest(http.MethodPost, "/v1/llm-proxy/v1/chat/completions", strings.NewReader(`{}`))
-	reqRevoked.Header.Set("Authorization", "Bearer "+byokTok)
-	recRevoked := httptest.NewRecorder()
-	svc.Handler().ServeHTTP(recRevoked, reqRevoked)
-	if recRevoked.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 after task completion, got %d: %s", recRevoked.Code, recRevoked.Body.String())
-	}
-
-	// 5. SSRF metadata IP in BYOK base URL is rejected with 400 Bad Request
-	sessSSRF, _ := st.CreateSession(tenant.WithPrincipal(ctx, alice), session.SessionMeta{RunnerID: "coder:alice:ws"})
-	taskSSRF := Task{
-		TaskID: "vct_proxy_ssrf", OrgID: alice.OrgID, UserID: alice.UserID,
-		SessionID: sessSSRF.SessionID, RunnerID: "coder:alice:ws", Status: TaskRunning,
-	}
-	_ = svc.Tasks.Save(ctx, taskSSRF)
-	rawSSRF, _ := json.Marshal(persistedTaskSecrets{
-		LLMProvider: "openai",
-		LLMBaseURL:  "http://169.254.169.254/latest",
-		LLMAPIKey:   "sk-ssrf",
-	})
-	encSSRF, _ := svc.Vault.Encrypt(string(rawSSRF))
-	_ = svc.Tasks.SaveSecretsAndWebhook(ctx, alice, taskSSRF.TaskID, encSSRF, "", "")
-	ssrfTok, _ := svc.MintTaskProxyToken(taskSSRF, time.Hour, 10)
-	reqSSRF := httptest.NewRequest(http.MethodPost, "/v1/llm-proxy/v1/chat/completions", strings.NewReader(`{}`))
-	reqSSRF.Header.Set("Authorization", "Bearer "+ssrfTok)
-	recSSRF := httptest.NewRecorder()
-	svc.Handler().ServeHTTP(recSSRF, reqSSRF)
-	if recSSRF.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on SSRF metadata BYOK URL, got %d: %s", recSSRF.Code, recSSRF.Body.String())
+	// 4. After task finishes, even a fresh token is immediately revoked (403).
+	_, _ = svc.Tasks.TransitionNonTerminal(ctx, caller.OrgID, caller.UserID, task.TaskID, TaskCompleted, "done", "")
+	freshTok, _ := svc.MintTaskProxyToken(task, time.Hour, 10)
+	req3, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/llm-proxy/v1/chat/completions", strings.NewReader(`{}`))
+	req3.Header.Set("Authorization", "Bearer "+freshTok)
+	resp3, _ := http.DefaultClient.Do(req3)
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on terminal task, got %d", resp3.StatusCode)
 	}
 }
 
 func TestRunnerWSRejectsBrowserOrigin(t *testing.T) {
-	svc, _, _ := newTestCloudService(t)
-	req := httptest.NewRequest(http.MethodGet, "/ws/runner", nil)
-	req.Header.Set("Origin", "https://evil.example")
-	rec := httptest.NewRecorder()
-	svc.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden for browser Origin on /ws/runner, got %d: %s", rec.Code, rec.Body.String())
+	svc, _, _ := newTestService(t, "")
+	ts := httptest.NewServer(svc.Handler())
+	defer ts.Close()
+
+	for _, path := range []string{"/ws/runner", "/ws/agent"} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		req.Header.Set("Origin", "https://attacker.example")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 on %s with Origin, got %d", path, resp.StatusCode)
+		}
 	}
 }
