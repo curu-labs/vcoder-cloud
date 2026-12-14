@@ -18,6 +18,21 @@ import (
 	"github.com/curu-labs/vcoder-cloud/internal/ecosystem"
 )
 
+const (
+	ForgeKindGitHub = "github"
+	ForgeKindGitea  = "gitea"
+)
+
+// ForgeConfig describes the target Git forge API endpoint and auth header
+// scheme without coupling vcoder-cloud to VBot's AppConnection domain model.
+type ForgeConfig struct {
+	Kind        string
+	EndpointURL string
+	AuthHeader  string
+	AuthPrefix  string
+	Headers     map[string]string
+}
+
 var (
 	repoFormatRe = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
 	branchSafeRe = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
@@ -140,9 +155,9 @@ func NewClient(allowPrivate bool) *Client {
 	}
 }
 
-func resolveAPIBase(conn ecosystem.AppConnection) string {
+func resolveAPIBase(conn ForgeConfig) string {
 	u := strings.TrimRight(strings.TrimSpace(conn.EndpointURL), "/")
-	if conn.Kind == ecosystem.ConnKindGitea && !strings.HasSuffix(u, "/api/v1") {
+	if conn.Kind == ForgeKindGitea && !strings.HasSuffix(u, "/api/v1") {
 		return u + "/api/v1"
 	}
 	if u == "" {
@@ -151,7 +166,7 @@ func resolveAPIBase(conn ecosystem.AppConnection) string {
 	return u
 }
 
-func (c *Client) doJSON(ctx context.Context, conn ecosystem.AppConnection, secret, method, fullURL string, reqBody any, out any) error {
+func (c *Client) doJSON(ctx context.Context, conn ForgeConfig, secret, method, fullURL string, reqBody any, out any) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -179,7 +194,7 @@ func (c *Client) doJSON(ctx context.Context, conn ecosystem.AppConnection, secre
 			hdr = "Authorization"
 		}
 		prefix := conn.AuthPrefix
-		if prefix == "" && conn.Kind == ecosystem.ConnKindGitea {
+		if prefix == "" && conn.Kind == ForgeKindGitea {
 			prefix = "token "
 		} else if prefix == "" {
 			prefix = "Bearer "
@@ -205,7 +220,7 @@ func (c *Client) doJSON(ctx context.Context, conn ecosystem.AppConnection, secre
 }
 
 // FetchPullRequest retrieves PR metadata and changed files/patches strictly from the Control Plane.
-func (c *Client) FetchPullRequest(ctx context.Context, conn ecosystem.AppConnection, secret, repo string, prNumber int) (PullRequestView, error) {
+func (c *Client) FetchPullRequest(ctx context.Context, conn ForgeConfig, secret, repo string, prNumber int) (PullRequestView, error) {
 	owner, name, err := ValidateRepoSlug(repo)
 	if err != nil {
 		return PullRequestView{}, err
@@ -254,7 +269,7 @@ func (c *Client) FetchPullRequest(ctx context.Context, conn ecosystem.AppConnect
 }
 
 // SubmitReview posts a Pull Request review (`COMMENT` / `REQUEST_CHANGES` / `APPROVE`) via GitHub or Gitea API.
-func (c *Client) SubmitReview(ctx context.Context, conn ecosystem.AppConnection, secret string, in CreateReviewInput) (string, error) {
+func (c *Client) SubmitReview(ctx context.Context, conn ForgeConfig, secret string, in CreateReviewInput) (string, error) {
 	owner, name, err := ValidateRepoSlug(in.Repo)
 	if err != nil {
 		return "", err
@@ -284,7 +299,7 @@ func (c *Client) SubmitReview(ctx context.Context, conn ecosystem.AppConnection,
 			if strings.TrimSpace(ic.Path) == "" || strings.TrimSpace(ic.Body) == "" || ic.Line <= 0 {
 				continue
 			}
-			if conn.Kind == ecosystem.ConnKindGitea {
+			if conn.Kind == ForgeKindGitea {
 				comments = append(comments, map[string]any{
 					"path":         ic.Path,
 					"new_position": ic.Line,
@@ -319,7 +334,7 @@ func (c *Client) SubmitReview(ctx context.Context, conn ecosystem.AppConnection,
 
 // PublishBranchAndCreatePR commits `in.Files` onto a brand-new `swe/*` branch and opens a Pull Request
 // directly from the Control Plane over HTTPS — ZERO Git credentials ever enter any Runner or Sandbox.
-func (c *Client) PublishBranchAndCreatePR(ctx context.Context, conn ecosystem.AppConnection, secret string, in PublishPRInput) (PublishPRResult, error) {
+func (c *Client) PublishBranchAndCreatePR(ctx context.Context, conn ForgeConfig, secret string, in PublishPRInput) (PublishPRResult, error) {
 	owner, name, err := ValidateRepoSlug(in.Repo)
 	if err != nil {
 		return PublishPRResult{}, err
@@ -343,13 +358,13 @@ func (c *Client) PublishBranchAndCreatePR(ctx context.Context, conn ecosystem.Ap
 		commitMsg = "feat: automated SWE update"
 	}
 
-	if conn.Kind == ecosystem.ConnKindGitea {
+	if conn.Kind == ForgeKindGitea {
 		return c.publishGitea(ctx, conn, secret, owner, name, baseBranch, branchName, commitMsg, in)
 	}
 	return c.publishGitHub(ctx, conn, secret, owner, name, baseBranch, branchName, commitMsg, in)
 }
 
-func (c *Client) publishGitHub(ctx context.Context, conn ecosystem.AppConnection, secret, owner, name, baseBranch, branchName, commitMsg string, in PublishPRInput) (PublishPRResult, error) {
+func (c *Client) publishGitHub(ctx context.Context, conn ForgeConfig, secret, owner, name, baseBranch, branchName, commitMsg string, in PublishPRInput) (PublishPRResult, error) {
 	base := resolveAPIBase(conn)
 	eOwner, eName := url.PathEscape(owner), url.PathEscape(name)
 
@@ -468,7 +483,7 @@ func (c *Client) publishGitHub(ctx context.Context, conn ecosystem.AppConnection
 	}, nil
 }
 
-func (c *Client) publishGitea(ctx context.Context, conn ecosystem.AppConnection, secret, owner, name, baseBranch, branchName, commitMsg string, in PublishPRInput) (PublishPRResult, error) {
+func (c *Client) publishGitea(ctx context.Context, conn ForgeConfig, secret, owner, name, baseBranch, branchName, commitMsg string, in PublishPRInput) (PublishPRResult, error) {
 	base := resolveAPIBase(conn)
 	eOwner, eName := url.PathEscape(owner), url.PathEscape(name)
 

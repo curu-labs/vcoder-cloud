@@ -22,12 +22,12 @@ type Vault struct {
 }
 
 // NewVault derives a 256-bit AES-GCM key from `masterMaterial`.
-// In local single-node dev where no explicit key is configured, a deterministic local-dev
-// fallback salt is used so developer tokens are still encrypted at rest rather than stored raw.
+// Fails closed when `masterMaterial` is empty: Encrypt and Decrypt return an
+// error instead of falling back to a hardcoded development seed.
 func NewVault(masterMaterial string) *Vault {
 	seed := strings.TrimSpace(masterMaterial)
 	if seed == "" {
-		seed = "vcoder-cloud-local-dev-vault-seed-v1"
+		return &Vault{}
 	}
 	key := sha256.Sum256([]byte(seed))
 	block, err := aes.NewCipher(key[:])
@@ -42,6 +42,11 @@ func NewVault(masterMaterial string) *Vault {
 		panic(fmt.Sprintf("vault gcm init: %v", err))
 	}
 	return &Vault{aead: aead}
+}
+
+// Enabled reports whether the vault was initialized with key material.
+func (v *Vault) Enabled() bool {
+	return v != nil && v.aead != nil
 }
 
 func (v *Vault) Encrypt(plaintext string) (string, error) {

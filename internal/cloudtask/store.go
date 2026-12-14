@@ -48,6 +48,7 @@ type Task struct {
 	Title           string     `json:"title"`
 	Prompt          string     `json:"prompt"`
 	Status          TaskStatus `json:"status"`
+	Version         int64      `json:"version,omitempty"`
 	CoderWebIDEURL  string     `json:"coder_web_ide_url,omitempty"`
 	VSCodeRemoteURI string     `json:"vscode_remote_uri,omitempty"`
 	PRURL           string     `json:"pr_url,omitempty"`
@@ -59,6 +60,13 @@ type Task struct {
 	WebhookURL      string     `json:"webhook_url,omitempty"`
 	CreatedAtMs     int64      `json:"created_at_ms"`
 	UpdatedAtMs     int64      `json:"updated_at_ms"`
+}
+
+// ReapedProvisioningTask captures a stale provisioning task transitioned to
+// failed by the reaper along with its encrypted webhook secret for notification.
+type ReapedProvisioningTask struct {
+	Task             Task
+	WebhookSecretEnc string
 }
 
 type TaskStore struct {
@@ -75,6 +83,11 @@ func NewTaskStore(db *sql.DB, postgres bool) (*TaskStore, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// IsPostgres reports whether the underlying database uses PostgreSQL.
+func (s *TaskStore) IsPostgres() bool {
+	return s != nil && s.postgres
 }
 
 func (s *TaskStore) rebind(q string) string {
@@ -113,6 +126,7 @@ func (s *TaskStore) migrate() error {
 			title TEXT NOT NULL DEFAULT '',
 			prompt TEXT NOT NULL DEFAULT '',
 			status TEXT NOT NULL,
+			version BIGINT NOT NULL DEFAULT 1,
 			coder_web_ide_url TEXT NOT NULL DEFAULT '',
 			vscode_remote_uri TEXT NOT NULL DEFAULT '',
 			pr_url TEXT NOT NULL DEFAULT '',
@@ -129,41 +143,50 @@ func (s *TaskStore) migrate() error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_vcoder_cloud_tasks_owner ON vcoder_cloud_tasks (org_id, user_id, created_at_ms DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_vcoder_cloud_tasks_session ON vcoder_cloud_tasks (session_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_vcoder_cloud_tasks_status_updated ON vcoder_cloud_tasks (status, updated_at_ms)`,
 	}
 	for _, st := range stmts {
 		if _, err := s.db.Exec(st); err != nil {
 			return fmt.Errorf("migrate vcoder_cloud_tasks: %w", err)
 		}
 	}
-	// Backfill columns for databases created before multi-replica persistence & usage tracking.
+	// Backfill columns for databases created before multi-replica persistence, usage tracking & optimistic CAS versioning.
 	_, _ = s.db.Exec(`ALTER TABLE vcoder_cloud_tasks ADD COLUMN enc_secrets_json TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE vcoder_cloud_tasks ADD COLUMN webhook_url TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE vcoder_cloud_tasks ADD COLUMN webhook_secret_enc TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE vcoder_cloud_tasks ADD COLUMN input_tokens BIGINT NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE vcoder_cloud_tasks ADD COLUMN output_tokens BIGINT NOT NULL DEFAULT 0`)
 	_, _ = s.db.Exec(`ALTER TABLE vcoder_cloud_tasks ADD COLUMN llm_calls BIGINT NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE vcoder_cloud_tasks ADD COLUMN version BIGINT NOT NULL DEFAULT 1`)
 	return nil
 }
 
 const taskSelectCols = `task_id, org_id, user_id, session_id, workspace_owner, workspace_name, runner_id,
 	repo_path, base_branch, worktree_slug, worktree_path, branch_name, title, prompt,
-	status, coder_web_ide_url, vscode_remote_uri, pr_url, summary, last_error,
+	status, version, coder_web_ide_url, vscode_remote_uri, pr_url, summary, last_error,
 	input_tokens, output_tokens, llm_calls, webhook_url, created_at_ms, updated_at_ms`
 
+// Save inserts a new task or updates an active (non-terminal) task row, bumping
+// its monotonic version. Once a task has reached a terminal state (completed,
+// failed, cancelled), Save refuses to overwrite it so late steer/provision/cancel
+// writes can never reopen or clobber a finished task.
 func (s *TaskStore) Save(ctx context.Context, t Task) error {
 	nowMs := time.Now().UnixMilli()
 	if t.CreatedAtMs == 0 {
 		t.CreatedAtMs = nowMs
 	}
 	t.UpdatedAtMs = nowMs
+	if t.Version <= 0 {
+		t.Version = 1
+	}
 	_, err := s.db.ExecContext(
 		ctx,
 		s.rebind(`INSERT INTO vcoder_cloud_tasks (
 			task_id, org_id, user_id, session_id, workspace_owner, workspace_name, runner_id,
 			repo_path, base_branch, worktree_slug, worktree_path, branch_name, title, prompt,
-			status, coder_web_ide_url, vscode_remote_uri, pr_url, summary, last_error,
+			status, version, coder_web_ide_url, vscode_remote_uri, pr_url, summary, last_error,
 			webhook_url, created_at_ms, updated_at_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (task_id) DO UPDATE SET
 			session_id = EXCLUDED.session_id,
 			workspace_owner = EXCLUDED.workspace_owner,
@@ -173,6 +196,7 @@ func (s *TaskStore) Save(ctx context.Context, t Task) error {
 			worktree_path = EXCLUDED.worktree_path,
 			branch_name = EXCLUDED.branch_name,
 			status = EXCLUDED.status,
+			version = vcoder_cloud_tasks.version + 1,
 			coder_web_ide_url = EXCLUDED.coder_web_ide_url,
 			vscode_remote_uri = EXCLUDED.vscode_remote_uri,
 			pr_url = EXCLUDED.pr_url,
@@ -180,13 +204,168 @@ func (s *TaskStore) Save(ctx context.Context, t Task) error {
 			last_error = EXCLUDED.last_error,
 			webhook_url = CASE WHEN EXCLUDED.webhook_url != '' THEN EXCLUDED.webhook_url ELSE vcoder_cloud_tasks.webhook_url END,
 			updated_at_ms = EXCLUDED.updated_at_ms
-		WHERE vcoder_cloud_tasks.org_id = EXCLUDED.org_id AND vcoder_cloud_tasks.user_id = EXCLUDED.user_id`),
+		WHERE vcoder_cloud_tasks.org_id = EXCLUDED.org_id
+		  AND vcoder_cloud_tasks.user_id = EXCLUDED.user_id
+		  AND vcoder_cloud_tasks.status NOT IN ('completed', 'failed', 'cancelled')`),
 		t.TaskID, t.OrgID, t.UserID, t.SessionID, t.WorkspaceOwner, t.WorkspaceName, t.RunnerID,
 		t.RepoPath, t.BaseBranch, t.WorktreeSlug, t.WorktreePath, t.BranchName, t.Title, t.Prompt,
-		string(t.Status), t.CoderWebIDEURL, t.VSCodeRemoteURI, t.PRURL, t.Summary, t.LastError,
+		string(t.Status), t.Version, t.CoderWebIDEURL, t.VSCodeRemoteURI, t.PRURL, t.Summary, t.LastError,
 		t.WebhookURL, t.CreatedAtMs, t.UpdatedAtMs,
 	)
 	return err
+}
+
+// CompareAndSave performs an optimistic CAS update on an active (non-terminal)
+// task matching `expectedVersion`, bumping `version` by 1. Returns (false, nil)
+// if the task was concurrently updated or already transitioned to a terminal state.
+func (s *TaskStore) CompareAndSave(ctx context.Context, expectedVersion int64, t Task) (Task, bool, error) {
+	nowMs := time.Now().UnixMilli()
+	t.UpdatedAtMs = nowMs
+	res, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE vcoder_cloud_tasks SET
+			session_id = ?,
+			workspace_owner = ?,
+			workspace_name = ?,
+			runner_id = ?,
+			worktree_slug = ?,
+			worktree_path = ?,
+			branch_name = ?,
+			status = ?,
+			version = version + 1,
+			coder_web_ide_url = ?,
+			vscode_remote_uri = ?,
+			pr_url = ?,
+			summary = ?,
+			last_error = ?,
+			updated_at_ms = ?
+		WHERE task_id = ? AND org_id = ? AND user_id = ? AND version = ?
+		  AND status NOT IN ('completed', 'failed', 'cancelled')`),
+		t.SessionID, t.WorkspaceOwner, t.WorkspaceName, t.RunnerID,
+		t.WorktreeSlug, t.WorktreePath, t.BranchName, string(t.Status),
+		t.CoderWebIDEURL, t.VSCodeRemoteURI, t.PRURL, t.Summary, t.LastError,
+		t.UpdatedAtMs,
+		strings.TrimSpace(t.TaskID), t.OrgID, t.UserID, expectedVersion,
+	)
+	if err != nil {
+		return Task{}, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return Task{}, false, err
+	}
+	if n == 0 {
+		return Task{}, false, nil
+	}
+	t.Version = expectedVersion + 1
+	return t, true, nil
+}
+
+// TransitionNonTerminal atomically transitions an active (non-terminal) task to
+// `status`, clearing secrets if the new status is terminal. Returns (false, nil)
+// when the task is already terminal or does not exist.
+func (s *TaskStore) TransitionNonTerminal(ctx context.Context, orgID, userID, taskID string, status TaskStatus, summary, lastErr string) (bool, error) {
+	nowMs := time.Now().UnixMilli()
+	clearSecretsExpr := "enc_secrets_json"
+	if status.IsTerminal() {
+		clearSecretsExpr = "''"
+	}
+	q := fmt.Sprintf(`UPDATE vcoder_cloud_tasks SET
+		status = ?,
+		summary = CASE WHEN ? != '' THEN ? ELSE summary END,
+		last_error = CASE WHEN ? != '' THEN ? ELSE last_error END,
+		enc_secrets_json = %s,
+		version = version + 1,
+		updated_at_ms = ?
+	WHERE task_id = ? AND org_id = ? AND user_id = ?
+	  AND status NOT IN ('completed', 'failed', 'cancelled')`, clearSecretsExpr)
+	res, err := s.db.ExecContext(
+		ctx,
+		s.rebind(q),
+		string(status), summary, summary, lastErr, lastErr, nowMs,
+		strings.TrimSpace(taskID), orgID, userID,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// ReapStaleProvisioning atomically fails tasks stuck in waking_workspace or
+// preparing_worktree whose updated_at_ms <= cutoffMs, clearing their encrypted
+// LLM/Forge secrets and returning them (with webhook secrets) for notification.
+func (s *TaskStore) ReapStaleProvisioning(ctx context.Context, cutoffMs int64, limit int, reason string) ([]ReapedProvisioningTask, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "workspace provisioning timed out or control plane restarted before execution began"
+	}
+	rows, err := s.db.QueryContext(
+		ctx,
+		s.rebind(`SELECT `+taskSelectCols+`, webhook_secret_enc
+			FROM vcoder_cloud_tasks
+			WHERE status IN ('waking_workspace', 'preparing_worktree')
+			  AND updated_at_ms <= ?
+			ORDER BY updated_at_ms ASC
+			LIMIT ?`),
+		cutoffMs, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var cands []ReapedProvisioningTask
+	for rows.Next() {
+		var t Task
+		var st, whSec string
+		if serr := rows.Scan(
+			&t.TaskID, &t.OrgID, &t.UserID, &t.SessionID, &t.WorkspaceOwner, &t.WorkspaceName, &t.RunnerID,
+			&t.RepoPath, &t.BaseBranch, &t.WorktreeSlug, &t.WorktreePath, &t.BranchName, &t.Title, &t.Prompt,
+			&st, &t.Version, &t.CoderWebIDEURL, &t.VSCodeRemoteURI, &t.PRURL, &t.Summary, &t.LastError,
+			&t.InputTokens, &t.OutputTokens, &t.LLMCalls, &t.WebhookURL, &t.CreatedAtMs, &t.UpdatedAtMs,
+			&whSec,
+		); serr == nil {
+			t.Status = TaskStatus(st)
+			cands = append(cands, ReapedProvisioningTask{Task: t, WebhookSecretEnc: whSec})
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(cands) == 0 {
+		return nil, nil
+	}
+
+	nowMs := time.Now().UnixMilli()
+	var reaped []ReapedProvisioningTask
+	for _, c := range cands {
+		res, uerr := s.db.ExecContext(
+			ctx,
+			s.rebind(`UPDATE vcoder_cloud_tasks
+				SET status = 'failed',
+				    last_error = ?,
+				    enc_secrets_json = '',
+				    version = version + 1,
+				    updated_at_ms = ?
+				WHERE task_id = ?
+				  AND version = ?
+				  AND status IN ('waking_workspace', 'preparing_worktree')`),
+			reason, nowMs, c.Task.TaskID, c.Task.Version,
+		)
+		if uerr != nil {
+			continue
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			c.Task.Status = TaskFailed
+			c.Task.LastError = reason
+			c.Task.Version++
+			c.Task.UpdatedAtMs = nowMs
+			reaped = append(reaped, c)
+		}
+	}
+	return reaped, nil
 }
 
 func (s *TaskStore) SaveSecretsAndWebhook(ctx context.Context, caller tenant.Principal, taskID, encSecrets, webhookURL, webhookSecretEnc string) error {
@@ -236,13 +415,35 @@ func (s *TaskStore) AddUsage(ctx context.Context, sessionID string, inputTokens,
 	return err
 }
 
+// RecordProxyCall increments llm_calls (and any parsed token usage) for a
+// `/v1/llm-proxy` request against `taskID`.
+func (s *TaskStore) RecordProxyCall(ctx context.Context, orgID, userID, taskID string, inputTokens, outputTokens int) error {
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	if outputTokens < 0 {
+		outputTokens = 0
+	}
+	_, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE vcoder_cloud_tasks
+			SET input_tokens = input_tokens + ?,
+			    output_tokens = output_tokens + ?,
+			    llm_calls = llm_calls + 1,
+			    updated_at_ms = ?
+			WHERE task_id = ? AND org_id = ? AND user_id = ?`),
+		inputTokens, outputTokens, time.Now().UnixMilli(), strings.TrimSpace(taskID), orgID, userID,
+	)
+	return err
+}
+
 func scanTaskRow(r interface{ Scan(...any) error }) (Task, error) {
 	var t Task
 	var st string
 	err := r.Scan(
 		&t.TaskID, &t.OrgID, &t.UserID, &t.SessionID, &t.WorkspaceOwner, &t.WorkspaceName, &t.RunnerID,
 		&t.RepoPath, &t.BaseBranch, &t.WorktreeSlug, &t.WorktreePath, &t.BranchName, &t.Title, &t.Prompt,
-		&st, &t.CoderWebIDEURL, &t.VSCodeRemoteURI, &t.PRURL, &t.Summary, &t.LastError,
+		&st, &t.Version, &t.CoderWebIDEURL, &t.VSCodeRemoteURI, &t.PRURL, &t.Summary, &t.LastError,
 		&t.InputTokens, &t.OutputTokens, &t.LLMCalls, &t.WebhookURL, &t.CreatedAtMs, &t.UpdatedAtMs,
 	)
 	t.Status = TaskStatus(st)
@@ -262,6 +463,32 @@ func (s *TaskStore) Get(ctx context.Context, caller tenant.Principal, taskID str
 	return t, err
 }
 
+// GetWithSecrets loads a task and its encrypted secrets strictly scoped to (orgID, userID, taskID).
+func (s *TaskStore) GetWithSecrets(ctx context.Context, caller tenant.Principal, taskID string) (Task, string, string, error) {
+	row := s.db.QueryRowContext(
+		ctx,
+		s.rebind(`SELECT `+taskSelectCols+`, enc_secrets_json, webhook_secret_enc FROM vcoder_cloud_tasks WHERE task_id = ? AND org_id = ? AND user_id = ?`),
+		strings.TrimSpace(taskID), caller.OrgID, caller.UserID,
+	)
+	var t Task
+	var st, encSecrets, webhookSecretEnc string
+	err := row.Scan(
+		&t.TaskID, &t.OrgID, &t.UserID, &t.SessionID, &t.WorkspaceOwner, &t.WorkspaceName, &t.RunnerID,
+		&t.RepoPath, &t.BaseBranch, &t.WorktreeSlug, &t.WorktreePath, &t.BranchName, &t.Title, &t.Prompt,
+		&st, &t.Version, &t.CoderWebIDEURL, &t.VSCodeRemoteURI, &t.PRURL, &t.Summary, &t.LastError,
+		&t.InputTokens, &t.OutputTokens, &t.LLMCalls, &t.WebhookURL, &t.CreatedAtMs, &t.UpdatedAtMs,
+		&encSecrets, &webhookSecretEnc,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Task{}, "", "", ErrTaskNotFound
+	}
+	if err != nil {
+		return Task{}, "", "", err
+	}
+	t.Status = TaskStatus(st)
+	return t, encSecrets, webhookSecretEnc, nil
+}
+
 // GetBySession loads the task and its encrypted secrets for a session, strictly
 // scoped to (orgID, userID) when orgID/userID are provided.
 func (s *TaskStore) GetBySession(ctx context.Context, sessionID, orgID, userID string) (Task, string, string, bool, error) {
@@ -277,7 +504,7 @@ func (s *TaskStore) GetBySession(ctx context.Context, sessionID, orgID, userID s
 	err := row.Scan(
 		&t.TaskID, &t.OrgID, &t.UserID, &t.SessionID, &t.WorkspaceOwner, &t.WorkspaceName, &t.RunnerID,
 		&t.RepoPath, &t.BaseBranch, &t.WorktreeSlug, &t.WorktreePath, &t.BranchName, &t.Title, &t.Prompt,
-		&st, &t.CoderWebIDEURL, &t.VSCodeRemoteURI, &t.PRURL, &t.Summary, &t.LastError,
+		&st, &t.Version, &t.CoderWebIDEURL, &t.VSCodeRemoteURI, &t.PRURL, &t.Summary, &t.LastError,
 		&t.InputTokens, &t.OutputTokens, &t.LLMCalls, &t.WebhookURL, &t.CreatedAtMs, &t.UpdatedAtMs,
 		&encSecrets, &webhookSecretEnc,
 	)

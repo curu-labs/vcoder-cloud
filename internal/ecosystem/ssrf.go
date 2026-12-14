@@ -14,6 +14,19 @@ import (
 
 var ErrSSRFBlocked = errors.New("blocked unsafe or private network endpoint (SSRF protection)")
 
+var reservedHeaders = map[string]bool{
+	"host":              true,
+	"content-length":    true,
+	"transfer-encoding": true,
+	"connection":        true,
+}
+
+// IsReservedHeader reports whether a caller-supplied HTTP header name must not
+// be forwarded onto outbound requests.
+func IsReservedHeader(name string) bool {
+	return reservedHeaders[strings.ToLower(strings.TrimSpace(name))]
+}
+
 var blockedCIDRs = func() []netip.Prefix {
 	raw := []string{
 		"0.0.0.0/8",

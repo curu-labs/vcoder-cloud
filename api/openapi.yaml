@@ -1,0 +1,506 @@
+openapi: 3.1.0
+info:
+  title: VCoder Cloud Public API (Contract C3)
+  version: 0.4.0
+  description: >
+    Standalone Kubernetes Coder cloud software-engineering control plane
+    (`vcoder-cloudd`). Dispatches isolated Git worktree coding tasks, streams
+    task events over SSE, exposes signed HMAC webhooks, and provides a
+    zero-secret `/v1/llm-proxy` gateway for headless coding agents.
+servers:
+  - url: http://vcoder-cloudd.vcoder-system.svc.cluster.local:8788
+    description: Cluster-internal Kubernetes Service
+security:
+  - BearerJWT: []
+  - ServiceToken: []
+paths:
+  /healthz:
+    get:
+      summary: Liveness and readiness health probe
+      security: []
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, service]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+                  service:
+                    type: string
+                    const: vcoder-cloudd
+
+  /v1/coder/workspaces:
+    post:
+      summary: List persistent Kubernetes Coder workspaces owned by the caller
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [coder_token]
+              properties:
+                coder_url:
+                  type: string
+                  format: uri
+                coder_token:
+                  type: string
+      responses:
+        "200":
+          description: Workspaces list with runner online status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workspaces]
+                properties:
+                  workspaces:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/WorkspaceSummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "502":
+          $ref: "#/components/responses/UpstreamError"
+
+  /v1/coder/workspaces/wake:
+    post:
+      summary: Wake a hibernated Coder workspace and mint pairing bootstrap command
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [coder_token, workspace_name]
+              properties:
+                coder_url:
+                  type: string
+                  format: uri
+                coder_token:
+                  type: string
+                workspace_owner:
+                  type: string
+                workspace_name:
+                  type: string
+      responses:
+        "200":
+          description: Workspace running state and pairing command
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workspace, woke_from_sleep, pairing_command]
+                properties:
+                  workspace:
+                    $ref: "#/components/schemas/WorkspaceSummary"
+                  woke_from_sleep:
+                    type: boolean
+                  pairing_command:
+                    type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/tasks:
+    get:
+      summary: List recent cloud coding tasks for the authenticated caller
+      responses:
+        "200":
+          description: Task list ordered by creation time descending
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tasks]
+                properties:
+                  tasks:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Task"
+    post:
+      summary: Create an asynchronous cloud coding task
+      description: >
+        Validates inputs, persists encrypted task-scoped credentials, and
+        returns `202 Accepted` immediately while workspace wake, runner
+        readiness, and locked Git worktree creation proceed asynchronously.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTaskRequest"
+      responses:
+        "202":
+          description: Task accepted for asynchronous provisioning
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskDetailResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/tasks/{taskID}:
+    get:
+      summary: Fetch coding task status and any active approval/question gate
+      parameters:
+        - $ref: "#/components/parameters/TaskID"
+      responses:
+        "200":
+          description: Task detail and optional pending gate
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskDetailResponse"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/tasks/{taskID}/events:
+    get:
+      summary: Stream live and historical task events over Server-Sent Events
+      parameters:
+        - $ref: "#/components/parameters/TaskID"
+        - name: after_seq
+          in: query
+          schema:
+            type: integer
+            format: uint64
+        - name: replay_only
+          in: query
+          schema:
+            type: string
+            enum: ["1"]
+      responses:
+        "200":
+          description: SSE stream (`text/event-stream`)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+
+  /v1/tasks/{taskID}/steer:
+    post:
+      summary: Send follow-up guidance to a non-terminal coding task
+      parameters:
+        - $ref: "#/components/parameters/TaskID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [prompt]
+              properties:
+                prompt:
+                  type: string
+                priority:
+                  type: string
+                  enum: [now, next]
+      responses:
+        "200":
+          description: Steer turn submitted
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/tasks/{taskID}/approve:
+    post:
+      summary: Approve, deny, or answer an active pending gate on a task
+      parameters:
+        - $ref: "#/components/parameters/TaskID"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                gate_id:
+                  type: string
+                decision:
+                  type: string
+                  enum: [allow_once, allow_session, deny]
+                feedback:
+                  type: string
+                modified_arguments:
+                  type: object
+                answers:
+                  type: object
+                  additionalProperties:
+                    type: string
+      responses:
+        "200":
+          description: Gate resolved and task resumed
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/tasks/{taskID}/cancel:
+    post:
+      summary: Cancel an active or provisioning task and immediately clear task secrets
+      parameters:
+        - $ref: "#/components/parameters/TaskID"
+      responses:
+        "200":
+          description: Cancellation result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cancelled]
+                properties:
+                  cancelled:
+                    type: boolean
+
+  /v1/llm-proxy/v1/messages:
+    post:
+      summary: Zero-secret streaming Anthropic Messages proxy scoped to a task token
+      description: >
+        Authenticated exclusively with a short-lived `vcp_*` task proxy token
+        (revoked immediately when the task reaches a terminal state). Injects
+        BYOK or platform credentials strictly inside `vcoder-cloudd`.
+      security:
+        - TaskProxyToken: []
+      responses:
+        "200":
+          description: Upstream Anthropic JSON or SSE response
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Task is terminal; proxy token revoked
+        "429":
+          description: Task LLM call quota exceeded
+
+  /v1/llm-proxy/v1/chat/completions:
+    post:
+      summary: Zero-secret streaming OpenAI Chat Completions proxy scoped to a task token
+      security:
+        - TaskProxyToken: []
+      responses:
+        "200":
+          description: Upstream OpenAI-compatible JSON or SSE response
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: Task is terminal; proxy token revoked
+        "429":
+          description: Task LLM call quota exceeded
+
+webhooks:
+  taskEvent:
+    post:
+      summary: Signed task lifecycle webhook delivered to CreateTaskRequest.webhook_url
+      parameters:
+        - name: X-VCoder-Event
+          in: header
+          required: true
+          schema:
+            type: string
+            enum: [task.updated, task.gate]
+        - name: X-VCoder-Signature
+          in: header
+          required: false
+          description: "`sha256=<hex>` HMAC-SHA256 over the raw JSON request body using webhook_secret"
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [event, timestamp_ms, task]
+              properties:
+                event:
+                  type: string
+                  enum: [task.updated, task.gate]
+                timestamp_ms:
+                  type: integer
+                  format: int64
+                task:
+                  $ref: "#/components/schemas/Task"
+      responses:
+        "200":
+          description: Webhook acknowledged (retried with exponential backoff on 429/5xx)
+
+components:
+  securitySchemes:
+    BearerJWT:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    ServiceToken:
+      type: apiKey
+      in: header
+      name: X-VCoder-Service-Token
+      description: Requires paired `X-VCoder-Org-Id` and `X-VCoder-User-Id` headers
+    TaskProxyToken:
+      type: http
+      scheme: bearer
+      description: Short-lived `vcp_*` token minted by `vcoder-cloudd` for `/v1/llm-proxy`
+
+  parameters:
+    TaskID:
+      name: taskID
+      in: path
+      required: true
+      schema:
+        type: string
+
+  responses:
+    BadRequest:
+      description: Invalid request payload
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Missing or invalid authentication
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Conflict:
+      description: State transition conflict
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    UpstreamError:
+      description: Upstream Coder or LLM gateway error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+    WorkspaceSummary:
+      type: object
+      required: [id, name, owner_name, status, runner_id, runner_online]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        owner_name: { type: string }
+        template_name: { type: string }
+        template_display_name: { type: string }
+        status: { type: string }
+        agent_status: { type: string }
+        runner_id: { type: string }
+        runner_online: { type: boolean }
+        coder_web_ide_url: { type: string }
+        vscode_remote_uri: { type: string }
+        last_used_at: { type: string }
+    CreateTaskRequest:
+      type: object
+      required: [workspace_name, repo_path, prompt]
+      properties:
+        workspace_owner: { type: string }
+        workspace_name: { type: string }
+        coder_url: { type: string, format: uri }
+        coder_token: { type: string }
+        repo_path: { type: string }
+        base_branch: { type: string, default: main }
+        title: { type: string }
+        prompt: { type: string }
+        model: { type: string }
+        llm_provider: { type: string, enum: [anthropic, openai] }
+        llm_base_url: { type: string, format: uri }
+        llm_api_key: { type: string }
+        forge_kind: { type: string, enum: [github, gitea] }
+        forge_url: { type: string, format: uri }
+        forge_token: { type: string }
+        forge_repo: { type: string }
+        webhook_url: { type: string, format: uri }
+        webhook_secret: { type: string }
+    TaskStatus:
+      type: string
+      enum:
+        - waking_workspace
+        - preparing_worktree
+        - running
+        - awaiting_approval
+        - awaiting_question
+        - completed
+        - failed
+        - cancelled
+    Task:
+      type: object
+      required:
+        - task_id
+        - org_id
+        - user_id
+        - session_id
+        - runner_id
+        - branch_name
+        - status
+        - created_at_ms
+        - updated_at_ms
+      properties:
+        task_id: { type: string }
+        org_id: { type: string }
+        user_id: { type: string }
+        session_id: { type: string }
+        workspace_owner: { type: string }
+        workspace_name: { type: string }
+        runner_id: { type: string }
+        repo_path: { type: string }
+        base_branch: { type: string }
+        worktree_slug: { type: string }
+        worktree_path: { type: string }
+        branch_name:
+          type: string
+          description: Unified `swe/*` branch namespace
+        title: { type: string }
+        prompt: { type: string }
+        status:
+          $ref: "#/components/schemas/TaskStatus"
+        version:
+          type: integer
+          format: int64
+        coder_web_ide_url: { type: string }
+        vscode_remote_uri: { type: string }
+        pr_url: { type: string }
+        summary: { type: string }
+        last_error: { type: string }
+        input_tokens: { type: integer, format: int64 }
+        output_tokens: { type: integer, format: int64 }
+        llm_calls: { type: integer, format: int64 }
+        webhook_url: { type: string }
+        created_at_ms: { type: integer, format: int64 }
+        updated_at_ms: { type: integer, format: int64 }
+    PendingGateView:
+      type: object
+      required: [gate_id, gate_kind, tool_name, created_at_ms]
+      properties:
+        gate_id: { type: string }
+        gate_kind: { type: string }
+        tool_name: { type: string }
+        reason: { type: string }
+        tainted: { type: boolean }
+        arguments: { type: object }
+        outbound_preview: { type: object }
+        created_at_ms: { type: integer, format: int64 }
+    TaskDetailResponse:
+      type: object
+      required: [task]
+      properties:
+        task:
+          $ref: "#/components/schemas/Task"
+        pending_gate:
+          $ref: "#/components/schemas/PendingGateView"
