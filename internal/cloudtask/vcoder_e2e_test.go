@@ -269,16 +269,24 @@ fi
 	time.Sleep(150 * time.Millisecond)
 
 	// Start a fresh agent in background shortly after Coder wake triggers.
-	var stopAgent2 context.CancelFunc
+	stopAgent2Ch := make(chan context.CancelFunc, 1)
+	wakeStopCh := make(chan struct{})
 	go func() {
 		for wokeCount.Load() == 0 {
-			time.Sleep(20 * time.Millisecond)
+			select {
+			case <-wakeStopCh:
+				return
+			case <-time.After(20 * time.Millisecond):
+			}
 		}
-		stopAgent2 = startAgent()
+		stopAgent2Ch <- startAgent()
 	}()
 	defer func() {
-		if stopAgent2 != nil {
-			stopAgent2()
+		close(wakeStopCh)
+		select {
+		case stop := <-stopAgent2Ch:
+			stop()
+		default:
 		}
 	}()
 

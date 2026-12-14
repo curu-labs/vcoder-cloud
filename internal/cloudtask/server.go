@@ -310,12 +310,16 @@ func (s *Service) onAgentGate(ctx context.Context, caller auth.Principal, gate c
 	rawGate, _ := json.Marshal(savedGate)
 	s.publishEvent(ctx, t.TaskID, t.SessionID, "gate_requested", rawGate)
 
+	nextStatus := TaskAwaitingApproval
 	if savedGate.GateKind == "question" {
-		t.Status = TaskAwaitingQuestion
-	} else {
-		t.Status = TaskAwaitingApproval
+		nextStatus = TaskAwaitingQuestion
 	}
-	if updated, ok, cerr := s.Tasks.CompareAndSave(ctx, t.Version, t); cerr == nil && ok {
+	if transitioned, cerr := s.Tasks.TransitionNonTerminal(ctx, t.OrgID, t.UserID, t.TaskID, nextStatus, "", ""); cerr == nil && transitioned {
+		updated, gerr := s.Tasks.Get(ctx, caller, t.TaskID)
+		if gerr != nil {
+			t.Status = nextStatus
+			updated = t
+		}
 		s.notifyTaskWebhookAsync(updated, whSec, "task.gate")
 	}
 }
@@ -331,17 +335,22 @@ func (s *Service) onAgentCompleted(ctx context.Context, caller auth.Principal, d
 	if t.LLMCalls == 0 && (done.InputTokens > 0 || done.OutputTokens > 0) {
 		_ = s.Tasks.AddUsage(ctx, t.SessionID, done.InputTokens, done.OutputTokens)
 	}
-	t.Status = TaskCompleted
-	if strings.TrimSpace(done.Summary) != "" {
-		t.Summary = strings.TrimSpace(done.Summary)
-	}
-	updated, transitioned, cerr := s.Tasks.CompareAndSave(ctx, t.Version, t)
+	summary := strings.TrimSpace(done.Summary)
+	transitioned, cerr := s.Tasks.TransitionNonTerminal(ctx, t.OrgID, t.UserID, t.TaskID, TaskCompleted, summary, "")
 	if cerr != nil || !transitioned {
 		return
 	}
-	_, _ = s.Tasks.ResolvePendingGate(ctx, updated.SessionID, "")
-	_ = s.Tasks.ClearSecrets(ctx, updated.SessionID)
-	_ = s.Tasks.ClearWebhookSecret(ctx, updated.SessionID)
+	_, _ = s.Tasks.ResolvePendingGate(ctx, t.SessionID, "")
+	_ = s.Tasks.ClearSecrets(ctx, t.SessionID)
+	_ = s.Tasks.ClearWebhookSecret(ctx, t.SessionID)
+	updated, gerr := s.Tasks.Get(ctx, caller, t.TaskID)
+	if gerr != nil {
+		t.Status = TaskCompleted
+		if summary != "" {
+			t.Summary = summary
+		}
+		updated = t
+	}
 	s.notifyTaskWebhookAsync(updated, whSec, "task.updated")
 }
 
@@ -353,18 +362,23 @@ func (s *Service) onAgentFailed(ctx context.Context, caller auth.Principal, fail
 	if err != nil || !ok || t.Status.IsTerminal() {
 		return
 	}
-	t.Status = TaskFailed
-	t.LastError = strings.TrimSpace(fail.Error)
-	if t.LastError == "" {
-		t.LastError = "headless vcoder failed"
+	errMsg := strings.TrimSpace(fail.Error)
+	if errMsg == "" {
+		errMsg = "headless vcoder failed"
 	}
-	updated, transitioned, cerr := s.Tasks.CompareAndSave(ctx, t.Version, t)
+	transitioned, cerr := s.Tasks.TransitionNonTerminal(ctx, t.OrgID, t.UserID, t.TaskID, TaskFailed, "", errMsg)
 	if cerr != nil || !transitioned {
 		return
 	}
-	_, _ = s.Tasks.ResolvePendingGate(ctx, updated.SessionID, "")
-	_ = s.Tasks.ClearSecrets(ctx, updated.SessionID)
-	_ = s.Tasks.ClearWebhookSecret(ctx, updated.SessionID)
+	_, _ = s.Tasks.ResolvePendingGate(ctx, t.SessionID, "")
+	_ = s.Tasks.ClearSecrets(ctx, t.SessionID)
+	_ = s.Tasks.ClearWebhookSecret(ctx, t.SessionID)
+	updated, gerr := s.Tasks.Get(ctx, caller, t.TaskID)
+	if gerr != nil {
+		t.Status = TaskFailed
+		t.LastError = errMsg
+		updated = t
+	}
 	s.notifyTaskWebhookAsync(updated, whSec, "task.updated")
 }
 
@@ -444,9 +458,7 @@ func (s *Service) publishPRForTask(ctx context.Context, t Task, sec persistedTas
 		return clibridge.PublishPRResponse{}, fmt.Errorf("failed to publish PR: %w", err)
 	}
 
-	t.PRURL = res.HTMLURL
-	t.BranchName = res.BranchName
-	_ = s.Tasks.Save(ctx, t)
+	_ = s.Tasks.UpdatePR(ctx, t.OrgID, t.UserID, t.TaskID, res.HTMLURL, res.BranchName)
 
 	out := clibridge.PublishPRResponse{
 		Number:     res.PRNumber,
@@ -762,6 +774,7 @@ func (s *Service) handleSteerTask(w http.ResponseWriter, r *http.Request, caller
 			writeJSONError(w, http.StatusInternalServerError, merr.Error())
 			return
 		}
+		_, _ = s.Tasks.TransitionToRunningIfNoPendingGate(r.Context(), caller.OrgID, caller.UserID, t.TaskID, t.SessionID)
 		var startRes clibridge.TaskStartResult
 		if serr := s.Hub.Call(agentCtx, t.RunnerID, "task.start", clibridge.TaskStartParams{
 			TaskID:          t.TaskID,
@@ -778,9 +791,9 @@ func (s *Service) handleSteerTask(w http.ResponseWriter, r *http.Request, caller
 			return
 		}
 		resumed = true
+	} else {
+		_, _ = s.Tasks.TransitionToRunningIfNoPendingGate(r.Context(), caller.OrgID, caller.UserID, t.TaskID, t.SessionID)
 	}
-
-	_, _ = s.Tasks.TransitionNonTerminal(r.Context(), caller.OrgID, caller.UserID, t.TaskID, TaskRunning, "", "")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"delivered": steerRes.Delivered,
@@ -860,6 +873,8 @@ func (s *Service) handleApproveTask(w http.ResponseWriter, r *http.Request, call
 			writeJSONError(w, http.StatusInternalServerError, merr.Error())
 			return
 		}
+		_, _ = s.Tasks.ResolvePendingGate(r.Context(), t.SessionID, gateID)
+		_, _ = s.Tasks.TransitionToRunningIfNoPendingGate(r.Context(), caller.OrgID, caller.UserID, t.TaskID, t.SessionID)
 		var startRes clibridge.TaskStartResult
 		if serr := s.Hub.Call(agentCtx, t.RunnerID, "task.start", clibridge.TaskStartParams{
 			TaskID:          t.TaskID,
@@ -877,10 +892,11 @@ func (s *Service) handleApproveTask(w http.ResponseWriter, r *http.Request, call
 			return
 		}
 		resumed = true
+	} else {
+		_, _ = s.Tasks.ResolvePendingGate(r.Context(), t.SessionID, gateID)
+		_, _ = s.Tasks.TransitionToRunningIfNoPendingGate(r.Context(), caller.OrgID, caller.UserID, t.TaskID, t.SessionID)
 	}
 
-	_, _ = s.Tasks.ResolvePendingGate(r.Context(), t.SessionID, gateID)
-	_, _ = s.Tasks.TransitionNonTerminal(r.Context(), caller.OrgID, caller.UserID, t.TaskID, TaskRunning, "", "")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"resumed": resumed,

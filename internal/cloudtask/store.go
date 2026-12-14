@@ -301,6 +301,49 @@ func (s *TaskStore) TransitionNonTerminal(ctx context.Context, orgID, userID, ta
 	return n > 0, err
 }
 
+// TransitionToRunningIfNoPendingGate atomically transitions an active
+// (non-terminal) task to running only when no pending approval/question gates
+// remain for its session. This prevents an approve/steer handler from clobbering
+// either a terminal transition or a newly emitted follow-up gate.
+func (s *TaskStore) TransitionToRunningIfNoPendingGate(ctx context.Context, orgID, userID, taskID, sessionID string) (bool, error) {
+	nowMs := time.Now().UnixMilli()
+	res, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE vcoder_cloud_tasks SET
+			status = 'running',
+			version = version + 1,
+			updated_at_ms = ?
+		WHERE task_id = ? AND org_id = ? AND user_id = ?
+		  AND status NOT IN ('completed', 'failed', 'cancelled')
+		  AND NOT EXISTS (
+		    SELECT 1 FROM vcoder_cloud_task_gates
+		    WHERE session_id = ? AND status = 'pending'
+		  )`),
+		nowMs, strings.TrimSpace(taskID), orgID, userID, strings.TrimSpace(sessionID),
+	)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// UpdatePR records the published PR URL and branch name without overwriting
+// concurrent status/summary/error transitions.
+func (s *TaskStore) UpdatePR(ctx context.Context, orgID, userID, taskID, prURL, branchName string) error {
+	_, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE vcoder_cloud_tasks SET
+			pr_url = ?,
+			branch_name = CASE WHEN ? != '' THEN ? ELSE branch_name END,
+			updated_at_ms = ?
+		WHERE task_id = ? AND org_id = ? AND user_id = ?`),
+		strings.TrimSpace(prURL), strings.TrimSpace(branchName), strings.TrimSpace(branchName),
+		time.Now().UnixMilli(), strings.TrimSpace(taskID), orgID, userID,
+	)
+	return err
+}
+
 // ReapStaleProvisioning atomically fails tasks stuck in waking_workspace or
 // preparing_worktree whose updated_at_ms <= cutoffMs, clearing their encrypted
 // LLM/Forge secrets and returning them (with webhook secrets) for notification.

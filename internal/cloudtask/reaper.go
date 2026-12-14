@@ -40,15 +40,16 @@ func (s *Service) ReapOnce(ctx context.Context, startup bool) (ReapReport, error
 		if gerr != nil || !ok || t.Status.IsTerminal() {
 			continue
 		}
-		t.Status = TaskFailed
-		t.LastError = "approval or question gate expired"
-		updated, transitioned, cerr := s.Tasks.CompareAndSave(ctx, t.Version, t)
+		const expiredReason = "approval or question gate expired"
+		transitioned, cerr := s.Tasks.TransitionNonTerminal(ctx, t.OrgID, t.UserID, t.TaskID, TaskFailed, "", expiredReason)
 		if cerr != nil || !transitioned {
 			continue
 		}
-		_ = s.Tasks.ClearSecrets(ctx, updated.SessionID)
-		_ = s.Tasks.ClearWebhookSecret(ctx, updated.SessionID)
-		s.notifyTaskWebhookAsync(updated, whSec, "task.updated")
+		_ = s.Tasks.ClearSecrets(ctx, t.SessionID)
+		_ = s.Tasks.ClearWebhookSecret(ctx, t.SessionID)
+		t.Status = TaskFailed
+		t.LastError = expiredReason
+		s.notifyTaskWebhookAsync(t, whSec, "task.updated")
 		rep.ExpiredGates++
 	}
 
