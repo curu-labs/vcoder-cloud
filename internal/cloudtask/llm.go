@@ -10,6 +10,16 @@ import (
 	"github.com/curu-labs/vcoder-cloud/internal/ecosystem"
 )
 
+// PlatformLLMConfig captures vcoder-cloudd's resolved platform-level LLM
+// credentials so both the internal engine and /v1/llm-proxy share one source of truth.
+type PlatformLLMConfig struct {
+	ProviderKind  string
+	BaseURL       string
+	APIKey        string
+	UseBearerAuth bool
+	DefaultModel  string
+}
+
 // NewLLMProvider builds a model provider: OpenAI-compatible when kind is
 // "openai", Anthropic otherwise. An empty Anthropic base URL means the public API.
 func NewLLMProvider(kind, baseURL, apiKey string) llm.Provider {
@@ -57,58 +67,78 @@ func firstNonEmptyEnv(getenv func(string) string, keys ...string) string {
 	return ""
 }
 
-// DefaultModelFromEnv reads the configured default SWE model ID from VCoder or
-// standard deployment environment variables.
+// DefaultModelFromEnv reads the configured default SWE model ID strictly from
+// VCoder Cloud environment variables (never VBOT_*).
 func DefaultModelFromEnv(getenv func(string) string) string {
 	if getenv == nil {
 		return ""
 	}
-	return firstNonEmptyEnv(getenv, "VCODER_DEFAULT_MODEL", "VCODER_MODEL", "VBOT_DEFAULT_MODEL")
+	return firstNonEmptyEnv(getenv, "VCODER_CLOUD_DEFAULT_MODEL", "VCODER_DEFAULT_MODEL", "VCODER_MODEL")
 }
 
-// LLMProviderFromEnv resolves vcoder-cloudd's platform LLM provider, prioritizing
-// standalone VCODER_* settings while remaining compatible with shared gateway envs:
-//
-//   - VCODER_LLM_PROVIDER / VBOT_LLM_PROVIDER (anthropic | openai) selects protocol;
-//     when unset, auto-detects from VCODER_API_KEY / ANTHROPIC_* / OPENAI_*.
-//   - VCODER_LLM_BASE_URL / VBOT_LLM_BASE_URL overrides the gateway URL, falling
-//     back to ANTHROPIC_BASE_URL or OPENAI_BASE_URL.
-func LLMProviderFromEnv(getenv func(string) string) (llm.Provider, string, error) {
+// ResolvePlatformLLMConfig resolves vcoder-cloudd's platform LLM configuration
+// strictly from VCODER_CLOUD_* / VCODER_* and standard ANTHROPIC_* / OPENAI_*
+// variables, without cross-service VBOT_* fallbacks.
+func ResolvePlatformLLMConfig(getenv func(string) string) (PlatformLLMConfig, error) {
+	if getenv == nil {
+		return PlatformLLMConfig{}, nil
+	}
 	env := func(k string) string { return strings.TrimSpace(getenv(k)) }
-	kind := strings.ToLower(firstNonEmptyEnv(getenv, "VCODER_LLM_PROVIDER", "VBOT_LLM_PROVIDER"))
-	anthToken := firstNonEmptyEnv(getenv, "VCODER_AUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "VBOT_AUTH_TOKEN")
-	anthKey := firstNonEmptyEnv(getenv, "VCODER_API_KEY", "ANTHROPIC_API_KEY", "VBOT_API_KEY")
-	oaiKey := firstNonEmptyEnv(getenv, "OPENAI_API_KEY", "VCODER_API_KEY", "VBOT_API_KEY")
+	kind := strings.ToLower(firstNonEmptyEnv(getenv, "VCODER_CLOUD_LLM_PROVIDER", "VCODER_LLM_PROVIDER"))
+	anthToken := firstNonEmptyEnv(getenv, "VCODER_CLOUD_AUTH_TOKEN", "VCODER_AUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN")
+	anthKey := firstNonEmptyEnv(getenv, "VCODER_CLOUD_API_KEY", "VCODER_API_KEY", "ANTHROPIC_API_KEY")
+	oaiKey := firstNonEmptyEnv(getenv, "OPENAI_API_KEY", "VCODER_CLOUD_API_KEY", "VCODER_API_KEY")
 
 	switch kind {
 	case "":
 		switch {
-		case anthToken != "" || env("ANTHROPIC_API_KEY") != "" || env("VCODER_API_KEY") != "":
+		case anthToken != "" || env("VCODER_CLOUD_API_KEY") != "" || env("VCODER_API_KEY") != "" || env("ANTHROPIC_API_KEY") != "":
 			kind = "anthropic"
 		case env("OPENAI_API_KEY") != "":
 			kind = "openai"
 		default:
-			return nil, "", nil
+			return PlatformLLMConfig{DefaultModel: DefaultModelFromEnv(getenv)}, nil
 		}
 	case "anthropic", "openai":
 	default:
-		return nil, "", fmt.Errorf("unknown LLM provider %q: want anthropic or openai", kind)
+		return PlatformLLMConfig{}, fmt.Errorf("unknown LLM provider %q: want anthropic or openai", kind)
 	}
 
 	if kind == "openai" {
-		baseURL := firstNonEmptyEnv(getenv, "VCODER_LLM_BASE_URL", "VBOT_LLM_BASE_URL", "OPENAI_BASE_URL")
+		baseURL := firstNonEmptyEnv(getenv, "VCODER_CLOUD_LLM_BASE_URL", "VCODER_LLM_BASE_URL", "OPENAI_BASE_URL")
 		if oaiKey == "" {
 			oaiKey = anthToken
 		}
-		return NewLLMProviderWithOptions("openai", baseURL, oaiKey, false, nil), "openai", nil
+		return PlatformLLMConfig{
+			ProviderKind: "openai",
+			BaseURL:      baseURL,
+			APIKey:       oaiKey,
+			DefaultModel: DefaultModelFromEnv(getenv),
+		}, nil
 	}
 
-	baseURL := firstNonEmptyEnv(getenv, "VCODER_LLM_BASE_URL", "VBOT_LLM_BASE_URL", "ANTHROPIC_BASE_URL")
+	baseURL := firstNonEmptyEnv(getenv, "VCODER_CLOUD_LLM_BASE_URL", "VCODER_LLM_BASE_URL", "ANTHROPIC_BASE_URL")
 	secret := anthKey
 	useBearer := false
 	if anthToken != "" {
 		secret = anthToken
 		useBearer = true
 	}
-	return NewLLMProviderWithOptions("anthropic", baseURL, secret, useBearer, nil), "anthropic", nil
+	return PlatformLLMConfig{
+		ProviderKind:  "anthropic",
+		BaseURL:       baseURL,
+		APIKey:        secret,
+		UseBearerAuth: useBearer,
+		DefaultModel:  DefaultModelFromEnv(getenv),
+	}, nil
+}
+
+// LLMProviderFromEnv builds vcoder-cloudd's platform LLM provider strictly from
+// VCODER_CLOUD_* / VCODER_* / ANTHROPIC_* / OPENAI_* environment variables.
+func LLMProviderFromEnv(getenv func(string) string) (llm.Provider, string, error) {
+	cfg, err := ResolvePlatformLLMConfig(getenv)
+	if err != nil || cfg.ProviderKind == "" {
+		return nil, "", err
+	}
+	return NewLLMProviderWithOptions(cfg.ProviderKind, cfg.BaseURL, cfg.APIKey, cfg.UseBearerAuth, nil), cfg.ProviderKind, nil
 }

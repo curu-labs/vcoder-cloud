@@ -26,41 +26,46 @@ import (
 	storageredis "github.com/curu-labs/vcoder-cloud/internal/storage/redis"
 )
 
-func envOr(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
+func envOr(fallback string, keys ...string) string {
+	for _, key := range keys {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
 	}
 	return fallback
 }
 
-func envIntOr(key string, fallback int) int {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			return n
+func envIntOr(fallback int, keys ...string) int {
+	for _, key := range keys {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				return n
+			}
 		}
 	}
 	return fallback
 }
 
 func main() {
-	addr := flag.String("addr", envOr("VCODER_CLOUD_ADDR", ":8788"), "HTTP/WebSocket listen address")
-	pgDSN := flag.String("pg-dsn", os.Getenv("VCODER_PG_DSN"), "PostgreSQL DSN for multi-pod clusters")
-	dbPath := flag.String("db", envOr("VCODER_DB_PATH", "./vcoder-cloud.sqlite"), "SQLite path when -pg-dsn is unset")
-	tablePrefix := flag.String("table-prefix", envOr("VCODER_TABLE_PREFIX", "vcoder_"), "SQL table namespace prefix for vcoder-cloud")
-	redisAddr := flag.String("redis-addr", os.Getenv("VCODER_REDIS_ADDR"), "Optional Redis host:port")
-	redisPass := flag.String("redis-pass", os.Getenv("VCODER_REDIS_PASS"), "Optional Redis password")
-	redisDB := flag.Int("redis-db", envIntOr("VCODER_REDIS_DB", 0), "Optional Redis logical DB index")
-	redisPrefix := flag.String("redis-prefix", envOr("VCODER_REDIS_PREFIX", "vcoder_cloud:"), "Redis key namespace prefix")
-	podID := flag.String("pod-id", envOr("POD_NAME", "vcoder-cloudd-0"), "Pod identifier")
-	podPeerURL := flag.String("pod-peer-url", os.Getenv("VCODER_POD_PEER_URL"), "Internal peer HTTP URL")
-	jwtSecret := flag.String("jwt-secret", os.Getenv("VCODER_JWT_SECRET"), "HMAC-SHA256 JWT secret")
-	masterKey := flag.String("master-key", os.Getenv("VCODER_MASTER_KEY"), "AES-256-GCM master key for at-rest task secrets")
-	internalSecret := flag.String("internal-secret", envOr("VCODER_CLOUD_INTERNAL_SECRET", os.Getenv("VCODER_INTERNAL_SECRET")), "Shared peer forward secret for vcoder-cloudd pods")
-	serviceToken := flag.String("service-token", os.Getenv("VCODER_SERVICE_TOKEN"), "Shared service token for external task dispatchers")
-	coderURL := flag.String("coder-url", os.Getenv("VCODER_CODER_URL"), "Trusted cluster Coder base URL")
-	publicWSURL := flag.String("public-ws-url", os.Getenv("VCODER_PUBLIC_WS_URL"), "Public/cluster WebSocket URL for Coder workspace vcoder-runner")
+	addr := flag.String("addr", envOr(":8788", "VCODER_CLOUD_ADDR"), "HTTP/WebSocket listen address")
+	pgDSN := flag.String("pg-dsn", envOr("", "VCODER_CLOUD_PG_DSN", "VCODER_PG_DSN"), "PostgreSQL DSN for multi-pod clusters")
+	dbPath := flag.String("db", envOr("./vcoder-cloud.sqlite", "VCODER_CLOUD_DB_PATH", "VCODER_DB_PATH"), "SQLite path when -pg-dsn is unset")
+	tablePrefix := flag.String("table-prefix", envOr("vcoder_", "VCODER_CLOUD_TABLE_PREFIX", "VCODER_TABLE_PREFIX"), "SQL table namespace prefix for vcoder-cloud")
+	redisAddr := flag.String("redis-addr", envOr("", "VCODER_CLOUD_REDIS_ADDR", "VCODER_REDIS_ADDR"), "Optional Redis host:port")
+	redisPass := flag.String("redis-pass", envOr("", "VCODER_CLOUD_REDIS_PASS", "VCODER_REDIS_PASS"), "Optional Redis password")
+	redisDB := flag.Int("redis-db", envIntOr(0, "VCODER_CLOUD_REDIS_DB", "VCODER_REDIS_DB"), "Optional Redis logical DB index")
+	redisPrefix := flag.String("redis-prefix", envOr("vcoder_cloud:", "VCODER_CLOUD_REDIS_PREFIX", "VCODER_REDIS_PREFIX"), "Redis key namespace prefix")
+	podID := flag.String("pod-id", envOr("vcoder-cloudd-0", "POD_NAME"), "Pod identifier")
+	podPeerURL := flag.String("pod-peer-url", envOr("", "VCODER_CLOUD_POD_PEER_URL", "VCODER_POD_PEER_URL"), "Internal peer HTTP URL")
+	jwtSecret := flag.String("jwt-secret", envOr("", "VCODER_CLOUD_JWT_SECRET", "VCODER_JWT_SECRET"), "HMAC-SHA256 JWT secret")
+	masterKey := flag.String("master-key", envOr("", "VCODER_CLOUD_MASTER_KEY", "VCODER_MASTER_KEY"), "AES-256-GCM master key for at-rest task secrets")
+	internalSecret := flag.String("internal-secret", envOr("", "VCODER_CLOUD_INTERNAL_SECRET", "VCODER_INTERNAL_SECRET"), "Shared peer forward secret for vcoder-cloudd pods")
+	serviceToken := flag.String("service-token", envOr("", "VCODER_CLOUD_SERVICE_TOKEN", "VCODER_SERVICE_TOKEN"), "Shared service token for external task dispatchers")
+	coderURL := flag.String("coder-url", envOr("", "VCODER_CLOUD_CODER_URL", "VCODER_CODER_URL"), "Trusted cluster Coder base URL")
+	publicWSURL := flag.String("public-ws-url", envOr("", "VCODER_CLOUD_PUBLIC_WS_URL", "VCODER_PUBLIC_WS_URL"), "Public/cluster WebSocket URL for Coder workspace vcoder-runner")
 	defaultModel := flag.String("default-model", cloudtask.DefaultModelFromEnv(os.Getenv), "Default SWE model ID")
 	maxIter := flag.Int("max-iterations", 40, "Maximum SWE loop iterations per coding task")
+	reapInterval := flag.Duration("reap-interval", 30*time.Second, "Background reaper interval for orphaned turns, expired gates, and stale provisioning")
 	flag.Parse()
 
 	multiPod := strings.TrimSpace(*podPeerURL) != "" || strings.TrimSpace(*redisAddr) != ""
@@ -99,6 +104,10 @@ func main() {
 		log.Fatalf("init task store: %v", err)
 	}
 
+	platformLLM, err := cloudtask.ResolvePlatformLLMConfig(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
+	}
 	provider, providerKind, err := cloudtask.LLMProviderFromEnv(os.Getenv)
 	if err != nil {
 		log.Fatal(err)
@@ -124,8 +133,10 @@ func main() {
 		log.Fatalf("init cloudtask service: %v", err)
 	}
 	svc.Vault = ecosystem.NewVault(*masterKey)
+	svc.PlatformLLM = platformLLM
+	svc.ProxySigningKey = *jwtSecret
 	svc.WebSearch = coreeco.NewWebSearchFromEnvOptions(coreeco.WebSearchEnvOptions{
-		EnvPrefixes: []string{"VCODER"},
+		EnvPrefixes: []string{"VCODER_CLOUD", "VCODER"},
 		Getenv:      os.Getenv,
 	})
 	svc.ServiceToken = *serviceToken
@@ -152,6 +163,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	svc.StartReaper(ctx, *reapInterval)
+
 	go func() {
 		log.Printf("[vcoder-cloudd] listening on %s (coder_url=%s, llm_provider=%s, table_prefix=%s)", *addr, *coderURL, providerKind, *tablePrefix)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -163,6 +176,7 @@ func main() {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutCtx)
+	_ = svc.Shutdown(shutCtx)
 }
 
 // minSecretBytes is the shortest accepted JWT, vault, internal peer, or service secret.

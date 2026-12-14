@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-
-	"github.com/curu-labs/vcoder-cloud/internal/ecosystem"
 )
 
 func TestNormalizeSWEBranch_AndSensitivePathGuard(t *testing.T) {
@@ -58,8 +56,8 @@ func TestGiteaPublishBranchAndReview(t *testing.T) {
 	defer gitea.Close()
 
 	client := NewClient(true)
-	conn := ecosystem.AppConnection{
-		Kind:        ecosystem.ConnKindGitea,
+	conn := ForgeConfig{
+		Kind:        ForgeKindGitea,
 		EndpointURL: gitea.URL,
 		AuthHeader:  "Authorization",
 		AuthPrefix:  "token ",
