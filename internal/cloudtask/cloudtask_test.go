@@ -335,3 +335,175 @@ func TestMultiReplicaSWEProfileAndStrictTenantBYOKIsolation(t *testing.T) {
 		t.Fatalf("expected SSE activity event replay, got %d:\n%s", sseRec.Code, sseRec.Body.String())
 	}
 }
+
+func TestTerminalTaskClearsSecretsAndRejectsSteer(t *testing.T) {
+	db, dialect, err := storage.OpenDatabase("", filepath.Join(t.TempDir(), "secrets_cleanup.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	st, err := storage.NewWithOptions(db, dialect, nil, storage.Options{TablePrefix: "vcoder_"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, err := NewTaskStore(db, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vault := ecosystem.NewVault(strings.Repeat("k", 32))
+	authn := tenant.NewAuthenticator(strings.Repeat("j", 32))
+	hub := runner.NewClusterHub("", runner.HubOptions{Authenticator: authn})
+	svc, err := NewService(st, ts, hub, nil, authn, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := loop.NewEngine(st, hub, mockLLM{}, loop.Config{
+		Profiles:     svc,
+		DefaultModel: "vcoder-swe-default",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Engine = eng
+	svc.Vault = vault
+
+	ctx := context.Background()
+	alice := tenant.Principal{OrgID: "org_curu", UserID: "alice"}
+	aliceTok, err := authn.SignToken(alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seedTaskWithSecrets := func(taskID string) string {
+		t.Helper()
+		sess, serr := st.CreateSession(tenant.WithPrincipal(ctx, alice), session.SessionMeta{
+			RunnerID: "coder:alice:ws",
+			Model:    "alice-model",
+		})
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		if err := svc.Tasks.Save(ctx, Task{
+			TaskID:         taskID,
+			OrgID:          alice.OrgID,
+			UserID:         alice.UserID,
+			SessionID:      sess.SessionID,
+			WorkspaceOwner: "alice",
+			WorkspaceName:  "ws",
+			RunnerID:       "coder:alice:ws",
+			Status:         TaskRunning,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rawSec, _ := json.Marshal(persistedTaskSecrets{
+			LLMAPIKey:  "sk-secret-key",
+			ForgeToken: "ghp_secret_pat",
+		})
+		encSec, err := vault.Encrypt(string(rawSec))
+		if err != nil {
+			t.Fatal(err)
+		}
+		encWebhook, err := vault.Encrypt("whsec_signing_secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.Tasks.SaveSecretsAndWebhook(ctx, alice, taskID, encSec, "", encWebhook); err != nil {
+			t.Fatal(err)
+		}
+		return sess.SessionID
+	}
+
+	// 1. Completing a task clears both enc_secrets_json and webhook_secret_enc
+	sessDone := seedTaskWithSecrets("vct_done")
+	svc.syncTaskFromSession(ctx, scenario.SessionRef{
+		SessionID: sessDone,
+		OrgID:     alice.OrgID,
+		UserID:    alice.UserID,
+	}, TaskCompleted, "")
+	gotTask, encSec, encWH, ok, err := svc.Tasks.GetBySession(ctx, sessDone, alice.OrgID, alice.UserID)
+	if err != nil || !ok {
+		t.Fatalf("GetBySession(done): ok=%v err=%v", ok, err)
+	}
+	if gotTask.Status != TaskCompleted || encSec != "" || encWH != "" {
+		t.Fatalf("expected completed task secrets cleared, got status=%s encSec=%q encWH=%q", gotTask.Status, encSec, encWH)
+	}
+
+	// 2. Steering a completed task fails closed with 409 Conflict
+	steerReq := httptest.NewRequest(http.MethodPost, "/v1/tasks/vct_done/steer", strings.NewReader(`{"prompt":"keep going"}`))
+	steerReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	steerRec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(steerRec, steerReq)
+	if steerRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when steering finished task, got %d: %s", steerRec.Code, steerRec.Body.String())
+	}
+
+	// 3. Failing a task clears secrets
+	sessFail := seedTaskWithSecrets("vct_fail")
+	svc.syncTaskFromSession(ctx, scenario.SessionRef{
+		SessionID: sessFail,
+		OrgID:     alice.OrgID,
+		UserID:    alice.UserID,
+	}, TaskFailed, "unit tests failed")
+	gotFail, encSecFail, encWHFail, ok, err := svc.Tasks.GetBySession(ctx, sessFail, alice.OrgID, alice.UserID)
+	if err != nil || !ok || gotFail.Status != TaskFailed || encSecFail != "" || encWHFail != "" {
+		t.Fatalf("expected failed task secrets cleared, got status=%s encSec=%q encWH=%q err=%v", gotFail.Status, encSecFail, encWHFail, err)
+	}
+
+	// 4. Cancelling via HTTP API clears secrets immediately
+	sessCancel := seedTaskWithSecrets("vct_cancel")
+	cancelReq := httptest.NewRequest(http.MethodPost, "/v1/tasks/vct_cancel/cancel", strings.NewReader(`{}`))
+	cancelReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	cancelRec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(cancelRec, cancelReq)
+	if cancelRec.Code != http.StatusOK {
+		t.Fatalf("cancel failed (%d): %s", cancelRec.Code, cancelRec.Body.String())
+	}
+	gotCancel, encSecCancel, encWHCancel, ok, err := svc.Tasks.GetBySession(ctx, sessCancel, alice.OrgID, alice.UserID)
+	if err != nil || !ok || gotCancel.Status != TaskCancelled || encSecCancel != "" || encWHCancel != "" {
+		t.Fatalf("expected cancelled task secrets cleared, got status=%s encSec=%q encWH=%q err=%v", gotCancel.Status, encSecCancel, encWHCancel, err)
+	}
+}
+
+func TestRequireCallerFailsClosedWhenAuthUnconfiguredOrBadServiceToken(t *testing.T) {
+	db, dialect, err := storage.OpenDatabase("", filepath.Join(t.TempDir(), "auth_fail_closed.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	st, err := storage.NewWithOptions(db, dialect, nil, storage.Options{TablePrefix: "vcoder_"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, err := NewTaskStore(db, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty JWT secret must NOT fall back to DefaultDevPrincipal on HTTP endpoints.
+	svc, err := NewService(st, ts, nil, nil, tenant.NewAuthenticator(""), nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.ServiceToken = strings.Repeat("s", 32)
+
+	reqNoAuth := httptest.NewRequest(http.MethodGet, "/v1/tasks", nil)
+	recNoAuth := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(recNoAuth, reqNoAuth)
+	if recNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when JWT authn is disabled, got %d: %s", recNoAuth.Code, recNoAuth.Body.String())
+	}
+
+	// Wrong X-VCoder-Service-Token must fail with 401 even if Authorization were also passed.
+	authn := tenant.NewAuthenticator(strings.Repeat("j", 32))
+	svc.Authn = authn
+	tok, _ := authn.SignToken(tenant.Principal{OrgID: "org_curu", UserID: "alice"})
+	reqBadSvc := httptest.NewRequest(http.MethodGet, "/v1/tasks", nil)
+	reqBadSvc.Header.Set("X-VCoder-Service-Token", "wrong-service-token")
+	reqBadSvc.Header.Set("Authorization", "Bearer "+tok)
+	recBadSvc := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(recBadSvc, reqBadSvc)
+	if recBadSvc.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong X-VCoder-Service-Token, got %d: %s", recBadSvc.Code, recBadSvc.Body.String())
+	}
+}
