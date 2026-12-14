@@ -1,5 +1,3 @@
-github.com/curu-labs/agent-core v0.3.2 h1:WZ5jNXE3h4MOmHHLSlFbrq/vOzHOsMeEKax4KqW0YbU=
-github.com/curu-labs/agent-core v0.3.2/go.mod h1:dhFthbdzCch99ioGGeXik2VTb8FElnonCJtmwW1Sh+k=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=

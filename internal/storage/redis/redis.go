@@ -1,4 +1,4 @@
-// Package redis implements cluster.RunnerDirectory and cluster.EventBus over
+// Package redis implements clibridge.AgentDirectory and clibridge.EventBus over
 // Redis Streams and atomic Lua scripts using a zero-external-dependency RESP2
 // client.
 package redis
@@ -16,8 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/curu-labs/agent-core/cluster"
-	"github.com/curu-labs/agent-core/protocol"
+	"github.com/curu-labs/vcoder-cloud/internal/clibridge"
 )
 
 type pooledRedisConn struct {
@@ -85,28 +84,35 @@ func (r *Backend) key(kind, id string) string {
 	return p + kind + ":" + id
 }
 
-func (r *Backend) PutRoute(ctx context.Context, route cluster.RunnerRoute, ttl time.Duration) error {
+func (r *Backend) PutRoute(ctx context.Context, route clibridge.AgentRoute, ttl time.Duration) error {
 	route.ExpiresAtMs = time.Now().Add(ttl).UnixMilli()
 	raw, err := json.Marshal(route)
 	if err != nil {
 		return err
 	}
-	_, err = r.execRESP(ctx, "SET", r.key("runner", route.RunnerID), string(raw), "PX", strconv.FormatInt(ttl.Milliseconds(), 10))
-	return err
+	if _, err := r.execRESP(ctx, "SET", r.key("runner", route.RunnerID), string(raw), "PX", strconv.FormatInt(ttl.Milliseconds(), 10)); err != nil {
+		return err
+	}
+	if route.OrgID != "" && route.UserID != "" {
+		ownerKey := r.key("owner_runners", route.OrgID+":"+route.UserID)
+		_, _ = r.execRESP(ctx, "SADD", ownerKey, route.RunnerID)
+		_, _ = r.execRESP(ctx, "PEXPIRE", ownerKey, strconv.FormatInt((ttl*4).Milliseconds(), 10))
+	}
+	return nil
 }
 
-func (r *Backend) GetRoute(ctx context.Context, runnerID string) (cluster.RunnerRoute, bool, error) {
+func (r *Backend) GetRoute(ctx context.Context, runnerID string) (clibridge.AgentRoute, bool, error) {
 	val, err := r.execRESP(ctx, "GET", r.key("runner", runnerID))
 	if err != nil {
-		return cluster.RunnerRoute{}, false, err
+		return clibridge.AgentRoute{}, false, err
 	}
 	s, ok := val.(string)
 	if !ok || s == "" {
-		return cluster.RunnerRoute{}, false, nil
+		return clibridge.AgentRoute{}, false, nil
 	}
-	var route cluster.RunnerRoute
+	var route clibridge.AgentRoute
 	if err := json.Unmarshal([]byte(s), &route); err != nil {
-		return cluster.RunnerRoute{}, false, err
+		return clibridge.AgentRoute{}, false, err
 	}
 	return route, true, nil
 }
@@ -127,14 +133,20 @@ local current = cjson.decode(raw)
 if current.pod_id ~= ARGV[1] or current.lease_id ~= ARGV[2] then return 0 end
 return redis.call('DEL', KEYS[1])`
 
-func (r *Backend) RefreshRoute(ctx context.Context, route cluster.RunnerRoute, ttl time.Duration) error {
+func (r *Backend) RefreshRoute(ctx context.Context, route clibridge.AgentRoute, ttl time.Duration) (bool, error) {
 	route.ExpiresAtMs = time.Now().Add(ttl).UnixMilli()
 	raw, err := json.Marshal(route)
 	if err != nil {
-		return err
+		return false, err
 	}
-	_, err = r.execRESP(ctx, "EVAL", refreshRouteScript, "1", r.key("runner", route.RunnerID), route.PodID, route.LeaseID, string(raw), strconv.FormatInt(ttl.Milliseconds(), 10))
-	return err
+	val, err := r.execRESP(ctx, "EVAL", refreshRouteScript, "1", r.key("runner", route.RunnerID), route.PodID, route.LeaseID, string(raw), strconv.FormatInt(ttl.Milliseconds(), 10))
+	if err != nil {
+		return false, err
+	}
+	if n, ok := val.(int64); ok {
+		return n == 1, nil
+	}
+	return true, nil
 }
 
 func (r *Backend) DeleteRoute(ctx context.Context, runnerID, podID, leaseID string) error {
@@ -142,33 +154,64 @@ func (r *Backend) DeleteRoute(ctx context.Context, runnerID, podID, leaseID stri
 	return err
 }
 
-// Allocate the event sequence and append in one Redis operation. Separate
-// INCR/XADD calls can race across pods and try to append an older stream ID.
+func (r *Backend) ListByOwner(ctx context.Context, orgID, userID string) ([]clibridge.AgentRoute, error) {
+	ownerKey := r.key("owner_runners", orgID+":"+userID)
+	val, err := r.execRESP(ctx, "SMEMBERS", ownerKey)
+	if err != nil {
+		return nil, err
+	}
+	members, _ := val.([]any)
+	nowMs := time.Now().UnixMilli()
+	out := make([]clibridge.AgentRoute, 0, len(members))
+	for _, m := range members {
+		rid, _ := m.(string)
+		if rid == "" {
+			continue
+		}
+		route, ok, gerr := r.GetRoute(ctx, rid)
+		if gerr != nil {
+			continue
+		}
+		if !ok || (route.ExpiresAtMs > 0 && nowMs > route.ExpiresAtMs) {
+			_, _ = r.execRESP(ctx, "SREM", ownerKey, rid)
+			continue
+		}
+		if route.OrgID == orgID && route.UserID == userID {
+			out = append(out, route)
+		}
+	}
+	return out, nil
+}
+
+// Allocate or record the event sequence and append in one Redis operation.
 const appendEventScript = `
-local seq = redis.call('INCR', KEYS[1])
+local seq = tonumber(ARGV[2])
+if not seq or seq <= 0 then
+  seq = redis.call('INCR', KEYS[1])
+else
+  local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
+  if seq > cur then redis.call('SET', KEYS[1], tostring(seq)) end
+end
 redis.call('XADD', KEYS[2], 'MAXLEN', '~', '4096', tostring(seq) .. '-0', 'e', ARGV[1])
 return seq`
 
-func (r *Backend) Publish(ctx context.Context, sessionID, turnID, kind string, payload any) (protocol.SessionEventParams, error) {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return protocol.SessionEventParams{}, err
+func (r *Backend) Publish(ctx context.Context, evt clibridge.AgentEvent) error {
+	if evt.CreatedAtMs == 0 {
+		evt.CreatedAtMs = time.Now().UnixMilli()
 	}
-	evt := protocol.SessionEventParams{SessionID: sessionID, TurnID: turnID, TimestampMs: uint64(time.Now().UnixMilli()), Kind: kind, Payload: raw}
 	eventJSON, err := json.Marshal(evt)
 	if err != nil {
-		return evt, err
+		return err
 	}
-	value, err := r.execRESP(ctx, "EVAL", appendEventScript, "2", r.key("seq", sessionID), r.key("events", sessionID), string(eventJSON))
+	value, err := r.execRESP(ctx, "EVAL", appendEventScript, "2", r.key("seq", evt.SessionID), r.key("events", evt.SessionID), string(eventJSON), strconv.FormatUint(evt.Seq, 10))
 	if err != nil {
-		return protocol.SessionEventParams{}, err
+		return err
 	}
 	seq, ok := value.(int64)
 	if !ok || seq <= 0 {
-		return protocol.SessionEventParams{}, errors.New("invalid Redis event sequence")
+		return errors.New("invalid Redis event sequence")
 	}
-	evt.Seq = uint64(seq)
-	return evt, nil
+	return nil
 }
 
 func (r *Backend) LatestSequence(ctx context.Context, sessionID string) (uint64, error) {
@@ -186,7 +229,7 @@ func (r *Backend) LatestSequence(ctx context.Context, sessionID string) (uint64,
 	return strconv.ParseUint(text, 10, 64)
 }
 
-func (r *Backend) ReplaySince(ctx context.Context, sessionID string, afterSeq uint64) ([]protocol.SessionEventParams, error) {
+func (r *Backend) ReplaySince(ctx context.Context, sessionID string, afterSeq uint64) ([]clibridge.AgentEvent, error) {
 	startID := fmt.Sprintf("(%d-0", afterSeq)
 	val, err := r.execRESP(ctx, "XRANGE", r.key("events", sessionID), startID, "+")
 	if err != nil {
@@ -195,12 +238,12 @@ func (r *Backend) ReplaySince(ctx context.Context, sessionID string, afterSeq ui
 	return decodeStreamEntries(val, afterSeq), nil
 }
 
-func decodeStreamEntries(val any, afterSeq uint64) []protocol.SessionEventParams {
+func decodeStreamEntries(val any, afterSeq uint64) []clibridge.AgentEvent {
 	entries, ok := val.([]any)
 	if !ok {
 		return nil
 	}
-	var out []protocol.SessionEventParams
+	var out []clibridge.AgentEvent
 	for _, rawEntry := range entries {
 		pair, ok := rawEntry.([]any)
 		if !ok || len(pair) < 2 {
@@ -219,7 +262,7 @@ func decodeStreamEntries(val any, afterSeq uint64) []protocol.SessionEventParams
 			k, _ := fields[i].(string)
 			v, _ := fields[i+1].(string)
 			if k == "e" && v != "" {
-				var evt protocol.SessionEventParams
+				var evt clibridge.AgentEvent
 				if json.Unmarshal([]byte(v), &evt) == nil {
 					evt.Seq = seq
 					out = append(out, evt)
@@ -230,12 +273,12 @@ func decodeStreamEntries(val any, afterSeq uint64) []protocol.SessionEventParams
 	return out
 }
 
-func (r *Backend) Subscribe(sessionID string) (<-chan protocol.SessionEventParams, func()) {
+func (r *Backend) Subscribe(sessionID string) (<-chan clibridge.AgentEvent, func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	initialCtx, initialCancel := context.WithTimeout(ctx, 3*time.Second)
 	cursor, _ := r.LatestSequence(initialCtx, sessionID)
 	initialCancel()
-	out := make(chan protocol.SessionEventParams, 512)
+	out := make(chan clibridge.AgentEvent, 512)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
